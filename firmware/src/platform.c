@@ -216,14 +216,22 @@ static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)   /* 1: a message (st
     *d2 = (uint8_t)(pk >> 24);
     return 1;
 }
-static void midi_send(uint32_t st, uint32_t d1, uint32_t d2)   /* from the main loop only */
+static volatile uint8_t in_audio;
+static void midi_send(uint32_t st, uint32_t d1, uint32_t d2)   /* the main loop; the audio ISR too (a module's render) */
 {
-    midi_out_event((st >> 4) | st << 8 | (d1 & 0x7Fu) << 16 | (d2 & 0x7Fu) << 24);
+    uint32_t pkt = (st >> 4) | st << 8 | (d1 & 0x7Fu) << 16 | (d2 & 0x7Fu) << 24, ie;
+    if (in_audio) {                             /* (the render: no send it could be cutting into) */
+        midi_out_event(pkt);
+        return;
+    }
+    ie = fm1_icfg() & 0x200u;                   /* the main loop: the render may send too, so the rings take one */
+    fm1_irq_off();                              /* at a time (a few instructions with the interrupts off) */
+    midi_out_event(pkt);
+    if (ie) fm1_irq_on();
 }
 
 /* ---- the timer: 10 kHz key scan, milliseconds, USB at 2 kHz. It outranks the audio ISR; nested in a
  * render it only scans, counts and feeds the USB audio stream (as sloopDX main.c) */
-static volatile uint8_t in_audio;
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed, last, acc;

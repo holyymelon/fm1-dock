@@ -136,6 +136,9 @@ typedef struct hb_host {
      * the same rules as render(), and no host call but ticks() */
     int (*c1_run)(void (*fn)(uint32_t), uint32_t arg);
     int (*c1_wait)(void);
+    /* midi_send from render() too (a module checks size first): a sequencer's notes and clock out on the
+     * block they fall in, over USB and Bluetooth MIDI as the render ends (midi_send itself: the main loop) */
+    void (*midi_out)(uint32_t st, uint32_t d1, uint32_t d2);
 } hb_host_t;
 /* the host has field f of hb_host_t (an older one ends before it) */
 #define HB_HOST_HAS(h, f) ((h)->size >= (uint32_t)(__builtin_offsetof(hb_host_t, f) + sizeof (h)->f))

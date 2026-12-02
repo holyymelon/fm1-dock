@@ -931,12 +931,14 @@ static volatile uint8_t in_render;
 static uint8_t cpu1_said;                       /* the second core's state as last logged */
 static int h_c1_run(void (*fn)(uint32_t), uint32_t arg) { return in_render && cpu1_run(fn, arg); }
 static int h_c1_wait(void) { return in_render ? cpu1_wait() : 0; }
+static void h_midi_out(uint32_t st_, uint32_t d1, uint32_t d2) { midi_send(st_, d1, d2); }   /* (render or main loop) */
 
 static const hb_host_t HOST = {
     HB_ABI, sizeof(hb_host_t), h_ms, h_ticks, hb_log, hb_log_u32,
     h_fill, h_text, h_cv_begin, cv_rect, cv_line, h_cv_pixel, h_cv_text, h_cv_blit,
     h_led, h_rand, mod_load, mod_save, h_midi_send, h_master, h_blit, h_text_w, h_bank_load, h_bank_save,
     h_sense_keys, h_key_sense, sense_cfg_set, h_bank_load_n, h_bank_save_n, h_bank_free, h_c1_run, h_c1_wait,
+    h_midi_out,
 };
 
 /* ---- the sound: the module renders (and the EQ filters), the host measures */
