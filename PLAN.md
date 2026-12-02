@@ -240,7 +240,8 @@ into a GPL firmware; fm1-base and Hortator use it.
   write over it: then there is no BLE (the host says so), the rest works. A boot deploy stops BLE
   before it writes there. The host keeps the glue only (`dock.c`: the setting, the rings).
 - **MIDI:** BLE in goes into `midi_in_q` (to a module as USB's); `midi_send` goes out over BLE too
-  while a central listens; notes a central left on are ended when it goes.
+  while a central listens (from the main loop or the audio interrupt: a module's `midi_out` sends from
+  `render`, on the block a note falls in); notes a central left on are ended when it goes.
 - **Off by default:** SYSTEM's BT MIDI OFF / ON. Off, the radio never starts.
 - **The radio's trims:** the unit's factory calibration, which the stock firmware keeps in its VM at
   flash 0xE8000. Optimist reads them there, keeps a copy with the settings, and never starts the

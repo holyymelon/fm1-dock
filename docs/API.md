@@ -148,7 +148,7 @@ USB-MIDI, class compliant, cable 0.
 | | |
 | --- | --- |
 | `midi_get(&status, &d1, &d2)` | 1 and the next message received, or 0. Call it from the main loop until 0 |
-| `midi_send(status, d1, d2)` | send one message (from the main loop only) |
+| `midi_send(status, d1, d2)` | send one message: from the main loop, or the audio interrupt (a module's `render`: `hb_host_t.midi_out`) |
 
 `status` includes the channel: `0x90` note on channel 1, `0x93` channel 4; a note on with velocity 0 is a
 note off. SysEx is the platform's (the updater): it does not reach the app.
