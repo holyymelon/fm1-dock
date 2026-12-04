@@ -69,11 +69,13 @@ static volatile uint32_t hb_fl_lo = 0x93000u;
 #define APP_SYSEX hb_sysex
 #define APP_MIDI_OUT ble_out                    /* BLE-MIDI (src/ble/hx.h): out from the audio ISR, in from TIMER5 */
 #define APP_T5_POLL t5_poll                     /* TIMER5: the DIN jack's UART flushed, BLE-MIDI in */
+#define APP_T5_RENDER t5_render                 /* TIMER5 nested in a render: the DIN jack's part (its clock on time) */
 #define APP_MIDI_RT rt_in                       /* USB-MIDI's clock and transport: rt_in, not the main loop's ring */
 #include <stdint.h>
-static void rt_in(uint32_t st);
+static void rt_in(uint32_t st, uint32_t at);
 static void ble_out(uint32_t pkt);
 static void t5_poll(void);
+static void t5_render(void);
 #if !BOARD_SMK37                                /* (the SMK-37's keys have two contacts: their velocity is the scan's) */
 static void hb_analog(uint32_t col, uint32_t rowbit, uint32_t v, uint32_t driven);
 static int hb_analog_drive(uint32_t col, uint32_t rowbit);
@@ -103,17 +105,22 @@ static int hb_analog_drive(uint32_t col, uint32_t rowbit);
  * between screen frames: late and in bursts, so a module stepping on MIDI clock lost steps (ATEK303's 16ths from a
  * Digitakt on the DIN jack at 120 BPM came every ~177 ms instead of 125 on an FM-1). Now USB's (usb.c, APP_MIDI_RT), BLE's and the DIN jack's go into rt_q from
  * TIMER5, and the audio interrupt hands them to the module just before its render (HB_F_MIDI_RT), else on to
- * rt_late for the main loop, as before. TIMER5 skips its part while a render runs (in_audio), so the two never
- * meet; each queue has one writer and one reader */
+ * rt_late for the main loop, as before. Each queue has one writer and one reader. Each one carries when it came
+ * in (midi_rt_when), to 0.5 ms: TIMER5 outranks the render, and in it still reads the DIN jack (t5_render) and
+ * peeks at USB's flags (usb.c usb_peek). Stamped as the poll after the render took them, a computer's clock read
+ * up to ~5 ms late half the time, and a follower on its stamps wobbled at the start */
 #define RTQ 64u
 static volatile uint8_t rt_q[RTQ], rt_late[RTQ];
+static volatile uint32_t rt_t[RTQ], rt_late_t[RTQ];     /* (when each came in: ticks; hb_host_t midi_rt_when) */
 static volatile uint32_t rt_w, rt_r, rl_w, rl_r;
+static uint32_t rt_at;                                  /* (the one midi() is handed now: when it came) */
 static volatile uint8_t st_q[RTQ];              /* the same again for the input stage (PLAY's tempo), in the main loop */
 static volatile uint32_t st_w, st_r;
-static void rt_in(uint32_t st)                  /* TIMER5 */
+static void rt_in(uint32_t st, uint32_t at)     /* TIMER5 (BLE: its interrupt's stamp) */
 {
     if (rt_w - rt_r < RTQ) {
         rt_q[rt_w % RTQ] = (uint8_t)st;
+        rt_t[rt_w % RTQ] = at;
         RING_PUBLISH();
         rt_w++;
     }
@@ -128,6 +135,7 @@ static int rt_late_get(uint8_t *st_, uint8_t *d1, uint8_t *d2)   /* main loop */
     if (rl_r == rl_w)
         return 0;
     *st_ = rt_late[rl_r % RTQ];
+    rt_at = rt_late_t[rl_r % RTQ];
     RING_PUBLISH();
     rl_r++;
     *d1 = *d2 = 0;
@@ -857,7 +865,7 @@ static int ble_midi_in_at(uint32_t pkt, uint32_t at)   /* TIMER5: the USB-MIDI r
 {
     uint32_t st = (pkt >> 8) & 0xFFu;
     if ((pkt & 15u) == 0xFu && (st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu)) {
-        rt_in(st);                              /* clock, transport: on time (rt_q) */
+        rt_in(st, at);                          /* clock, transport: on time (rt_q) */
         return 1;
     }
     if (mi_w - mi_r >= MQ)
@@ -1391,6 +1399,7 @@ static const void *h_pack_find(const char *name, uint32_t *size)   /* a data pac
 }
 static void h_midi_out(uint32_t st_, uint32_t d1, uint32_t d2) { midi_send(st_, d1, d2); }   /* (render or main loop) */
 static uint32_t h_midi_when(void) { return midi_rx_at; }
+static uint32_t h_midi_rt_when(void) { return rt_at; }
 
 static const hb_host_t HOST = {
     HB_ABI, sizeof(hb_host_t), h_ms, h_ticks, hb_log, hb_log_u32,
@@ -1398,7 +1407,7 @@ static const hb_host_t HOST = {
     h_led, h_rand, mod_load, mod_save, h_midi_send, h_master, h_blit, h_text_w, h_bank_load, h_bank_save,
     h_sense_keys, h_key_sense, sense_cfg_set, h_bank_load_n, h_bank_save_n, h_bank_free, h_c1_run, h_c1_wait,
     BOARD_SMK37 ? HB_BOARD_SMK37 : HB_BOARD_FM1, h_key_base, h_pack_find, h_key_note, h_play_entry, h_key_ch,
-    h_midi_out, h_midi_when,
+    h_midi_out, h_midi_when, h_midi_rt_when,
 };
 
 /* ---- the sound: the module renders (and the EQ filters), the host measures */
@@ -1406,13 +1415,15 @@ static void app_audio(int32_t *out, uint32_t n)
 {
     const hb_module_t *m = hb_active;
     while (rt_r != rt_w) {                      /* clock and transport since the last block (rt_q) */
-        uint32_t st = rt_q[rt_r % RTQ];
+        uint32_t st = rt_q[rt_r % RTQ], at = rt_t[rt_r % RTQ];
         RING_PUBLISH();
         rt_r++;
-        if (m && m->midi && (m->flags & HB_F_MIDI_RT))
-            m->midi(st, 0, 0);
-        else if (rl_w - rl_r < RTQ) {
+        if (m && m->midi && (m->flags & HB_F_MIDI_RT)) {
+            rt_at = at;                         /* (midi_rt_when: the main loop's late ones don't meet these: one */
+            m->midi(st, 0, 0);                  /*  path or the other, by the module's flag) */
+        } else if (rl_w - rl_r < RTQ) {
             rt_late[rl_w % RTQ] = (uint8_t)st;
+            rt_late_t[rl_w % RTQ] = at;
             RING_PUBLISH();
             rl_w++;
         }
@@ -1677,7 +1688,7 @@ static void __attribute__((unused)) din_pull(void)   /* (unused on the SMK-37: n
         din_r = (din_r + 1u) % DIN_RING;
         if (b >= 0xF8u) {                       /* real time, anywhere (between a message's bytes too) */
             if (b == 0xF8u || b == 0xFAu || b == 0xFBu || b == 0xFCu)
-                rt_in(b);
+                rt_in(b, fm1_ticks());
             continue;                           /* active sensing, reset: ignored */
         }
         if (din_fw - din_fr < DIN_FIFO) {
@@ -1712,6 +1723,14 @@ static void t5_poll(void)
     smo_tick();                                 /* the TRS jack: one byte when the last has gone */
 #endif
     ble_poll();
+}
+static void t5_render(void)                     /* TIMER5 nested in a render, 2 kHz: the DIN jack's bytes as they come
+                                                 * (din_pull touches only its own ring, rt_q and din_fifo: one writer each) */
+{
+#if !BOARD_SMK37
+    fm1_uart1_rx_take();
+    din_pull();
+#endif
 }
 
 static struct { uint8_t st, n, d[2]; } din;      /* the parser: running status, data bytes so far */

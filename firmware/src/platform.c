@@ -240,7 +240,7 @@ static void midi_send(uint32_t st, uint32_t d1, uint32_t d2)   /* the main loop;
 }
 
 /* ---- the timer: 10 kHz key scan, milliseconds, USB at 2 kHz. It outranks the audio ISR; nested in a
- * render it only scans, counts and feeds the USB audio stream (as sloopDX main.c) */
+ * render it only scans, counts, feeds the USB audio stream (as sloopDX main.c) and notes when MIDI came */
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed, last, acc;
@@ -258,8 +258,13 @@ void fm1_timer5_irq(void)
     if (++sub == 10u)
         sub = 0;
     if (in_audio) {
-        if (usb_due)
+        if (usb_due) {
+            usb_peek(t0);                       /* (a MIDI packet in the render: stamped as it came) */
+#ifdef APP_T5_RENDER
+            APP_T5_RENDER();                    /* the app's part that may run in a render (fm1-dock: the DIN jack) */
+#endif
             uac_service();
+        }
         return;
     }
     if (owed) {

@@ -183,9 +183,15 @@ typedef struct hb_host {
      * block they fall in, over USB and Bluetooth MIDI as the render ends (midi_send itself: the main loop) */
     void (*midi_out)(uint32_t st, uint32_t d1, uint32_t d2);
     /* from midi() in the main loop (a module checks size first): when the message it is handed came in over USB or
-     * Bluetooth MIDI, as ticks() counted then (stamped as TIMER5 took it in: within 0.5 ms, later while a render
-     * runs); 0 when unknown (the DIN jack, clock and transport, the keys). Two FM-1s timing each other (LINK) */
+     * Bluetooth MIDI, as ticks() counted then (USB: as TIMER5 first saw it, within 0.5 ms, a render running or not;
+     * Bluetooth: in its own interrupt); 0 when unknown (the DIN jack, clock and transport, the keys). Two FM-1s timing
+     * each other (LINK) */
     uint32_t (*midi_when)(void);
+    /* from midi() with clock or transport (F8 FA FB FC; a module checks size first): when it came in, as ticks()
+     * counted then: over USB and the DIN jack as TIMER5 first saw it (within 0.5 ms, a render running or not),
+     * Bluetooth MIDI in its own interrupt; 0 unknown. HB_F_MIDI_RT's come before the render they're due in, a block
+     * (5.8 ms) at most after: a module following the clock places the pulses by this */
+    uint32_t (*midi_rt_when)(void);
 } hb_host_t;
 enum { HB_BOARD_FM1 = 0, HB_BOARD_SMK37 = 1 };
 /* the host has field f of hb_host_t (an older one ends before it) */

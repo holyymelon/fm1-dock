@@ -2,7 +2,8 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* USB full-speed device on USB0: a class-compliant USB-MIDI interface.
  * All SIE traffic happens in usb_poll(), called from the TIMER5 ISR at 2 kHz,
- * so INDEX is never shared and no USB IRQ is needed. MIDI in goes to a ring
+ * so INDEX is never shared and no USB IRQ is needed (nested in a render, TIMER5
+ * only peeks at the OUT flags, usb_peek, and feeds the audio stream). MIDI in goes to a ring
  * the audio ISR drains; MIDI out comes from a ring the audio ISR fills.
  * SysEx F0 22 24 35 7D F7 (soft key) asks the main loop to enter UBOOT.
  * VID 0x1209 / PID 0x0001 is the pid.codes test id.
@@ -146,8 +147,11 @@ static struct {
     volatile uint8_t uboot_req;
     volatile uint8_t ota_req;    /* F0 22 24 35 7F F7: M-UPGRADE upgrade command (FELUCCA_OTA) */
     uint8_t rx_pend;             /* EP1 OUT packet seen, not yet taken (the MIDI ring was too full) */
+    uint8_t rx_ir;               /* the OUT flags usb_peek read (and so cleared) in a render, for the poll after it */
+    uint32_t rx_at;              /* when it first saw EP1's (ticks) */
     uint32_t rx_held, rx_bad;    /* packets held back (NAK) for room, malformed events ignored */
 } usb;
+static uint32_t ep1_at;          /* when the EP1 packet being taken came in (ticks): its events' midi_in_t, APP_MIDI_RT's */
 
 #if FELUCCA_OTA
 /* M-UPGRADE SysEx (ota.c): one received frame at a time (7-bit bytes between
@@ -756,12 +760,12 @@ static void midi_in_event(uint32_t pkt)
     }
     if (cin == 0xFu && (st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu)) {   /* clock, transport */
 #ifdef APP_MIDI_RT
-        APP_MIDI_RT(st);                               /* the app's (fm1-dock: to the module before its render) */
+        APP_MIDI_RT(st, ep1_at);                       /* the app's (fm1-dock: to the module before its render) */
         return;
 #endif
         if (mi_w - mi_r < MQ) {
             midi_in_q[mi_w % MQ] = 0xFu | st << 8;
-            midi_in_t[mi_w % MQ] = fm1_ticks();
+            midi_in_t[mi_w % MQ] = ep1_at;
             RING_PUBLISH();
             mi_w++;
         }
@@ -771,7 +775,7 @@ static void midi_in_event(uint32_t pkt)
         (cin == 0xCu || cin == 0xDu || !(pkt & 0x80000000u))) {
         if (mi_w - mi_r < MQ) {
             midi_in_q[mi_w % MQ] = pkt;
-            midi_in_t[mi_w % MQ] = fm1_ticks();
+            midi_in_t[mi_w % MQ] = ep1_at;
             RING_PUBLISH();
             mi_w++;
         }
@@ -799,9 +803,10 @@ static int ep1_take(const uint8_t *b, uint32_t n)
     return 1;
 }
 
-static void ep1_rx(void)                                /* leaves the packet (NAK) while the ring is too full */
+static void ep1_rx(uint32_t at)                         /* leaves the packet (NAK) while the ring is too full */
 {
     uint32_t csr, n;
+    ep1_at = at;
     sie_wr(S_INDEX, 1);
     csr = sie_rd(S_RXCSR1) | (sie_rd(S_RXCSR2) << 8);
     if (!(csr & 1u)) {
@@ -1191,6 +1196,25 @@ static void uac_service(void)
 }
 #endif
 
+/* TIMER5 nested in a render, 2 kHz (usb_poll waits for the render's end): EP1's flag read now, so a MIDI packet
+ * that comes in a render is stamped as it came, to 0.5 ms, not up to a block late as the poll after it takes it. A
+ * clock that a render hid half the time made the pulses look up to ~5 ms late; a step on the first pulse, and the
+ * tempo from the first few, followed that. One SIE round trip; the flags are kept for that poll */
+static void usb_peek(uint32_t at)
+{
+#ifndef FELUCCA_LOADER
+    uint32_t ir;
+    if (!usb.up || !usb.config)
+        return;
+    ir = sie_rd(S_INTRRX1);
+    if ((ir & 0x02u) && !(usb.rx_ir & 0x02u))
+        usb.rx_at = at;
+    usb.rx_ir |= (uint8_t)ir;
+#else
+    (void)at;
+#endif
+}
+
 static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
 {
     uint32_t iu, it, ir;
@@ -1225,7 +1249,7 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
     ir = sie_rd(S_INTRRX1) | sie_rd(S_INTRRX2) << 8;
 #else
     it = sie_rd(S_INTRTX1);                             /* EP0..7 only: skipping INTR*2 saves */
-    ir = sie_rd(S_INTRRX1);                             /* 2 SIE round trips per poll */
+    ir = sie_rd(S_INTRRX1) | usb.rx_ir;                 /* 2 SIE round trips per poll (rx_ir: what usb_peek read) */
 #endif
     if (iu & 0x01u) {                                   /* suspend: the bus went idle */
         usb.suspends++;
@@ -1247,6 +1271,7 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
         usb.e0_tx = 0;
         usb.has_pend_addr = 0;
         usb.rx_pend = 0;
+        usb.rx_ir = 0;
 #if FELUCCA_CDC
         cdc.dtr = 0;
         cdc.e0_rx = 0;
@@ -1267,7 +1292,8 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
     if (ir & 0x02u)
         usb.rx_pend = 1;                                /* (the flag reads once: remember the packet) */
     if (usb.rx_pend)
-        ep1_rx();
+        ep1_rx(usb.rx_ir & 0x02u ? usb.rx_at : fm1_ticks());
+    usb.rx_ir = 0;
     if (usb.config)
         ep1_tx();
 #if FELUCCA_CDC
