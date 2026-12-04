@@ -863,6 +863,7 @@ static int ble_midi_in(uint32_t pkt)            /* TIMER5: the USB-MIDI ring's o
     if (mi_w - mi_r >= MQ)
         return 0;
     midi_in_q[mi_w % MQ] = pkt;
+    midi_in_t[mi_w % MQ] = fm1_ticks();         /* (when: hb_host_t midi_when) */
     RING_PUBLISH();
     mi_w++;
     return 1;
@@ -1388,6 +1389,7 @@ static const void *h_pack_find(const char *name, uint32_t *size)   /* a data pac
     return (const void *)pkm[i].file->base;
 }
 static void h_midi_out(uint32_t st_, uint32_t d1, uint32_t d2) { midi_send(st_, d1, d2); }   /* (render or main loop) */
+static uint32_t h_midi_when(void) { return midi_rx_at; }
 
 static const hb_host_t HOST = {
     HB_ABI, sizeof(hb_host_t), h_ms, h_ticks, hb_log, hb_log_u32,
@@ -1395,7 +1397,7 @@ static const hb_host_t HOST = {
     h_led, h_rand, mod_load, mod_save, h_midi_send, h_master, h_blit, h_text_w, h_bank_load, h_bank_save,
     h_sense_keys, h_key_sense, sense_cfg_set, h_bank_load_n, h_bank_save_n, h_bank_free, h_c1_run, h_c1_wait,
     BOARD_SMK37 ? HB_BOARD_SMK37 : HB_BOARD_FM1, h_key_base, h_pack_find, h_key_note, h_play_entry, h_key_ch,
-    h_midi_out,
+    h_midi_out, h_midi_when,
 };
 
 /* ---- the sound: the module renders (and the EQ filters), the host measures */
@@ -3791,6 +3793,8 @@ static void app_main(void)
 
         while ((from = rt_late_get(&s, &d1, &d2) ? 3u : midi_get(&s, &d1, &d2) ? 1u : din_get(&s, &d1, &d2) ? 2u : 0) != 0) {   /* clock for a module without HB_F_MIDI_RT, USB / BLE-MIDI, the DIN jack */
             in_ev_t ev = {(uint8_t)(from == 2u ? IN_DIN : IN_MIDI), s, d1, d2, IN_NOKEY, 0};
+            if (from != 1u)
+                midi_rx_at = 0;                 /* (when it came: USB and BLE-MIDI's only) */
             in_route(ev);                         /* (input.c: MIDI THRU, MIDI CH, CC7 VOLUME, AFTERTOUCH, the synth) */
         }
         in_stage_poll();                        /* (input.c: the input stage's clock and its tick) */

@@ -182,6 +182,10 @@ typedef struct hb_host {
     /* midi_send from render() too (a module checks size first): a sequencer's notes and clock out on the
      * block they fall in, over USB and Bluetooth MIDI as the render ends (midi_send itself: the main loop) */
     void (*midi_out)(uint32_t st, uint32_t d1, uint32_t d2);
+    /* from midi() in the main loop (a module checks size first): when the message it is handed came in over USB or
+     * Bluetooth MIDI, as ticks() counted then (stamped as TIMER5 took it in: within 0.5 ms, later while a render
+     * runs); 0 when unknown (the DIN jack, clock and transport, the keys). Two FM-1s timing each other (LINK) */
+    uint32_t (*midi_when)(void);
 } hb_host_t;
 enum { HB_BOARD_FM1 = 0, HB_BOARD_SMK37 = 1 };
 /* the host has field f of hb_host_t (an older one ends before it) */

@@ -211,12 +211,14 @@ static int settings_save(const void *p, uint32_t n)   /* p in RAM, n <= 256 */
 }
 
 /* ---- MIDI over USB: 4-byte USB-MIDI packets, cable 0 */
+static uint32_t midi_rx_at;                     /* when the message midi_get gave last came in (fm1_ticks); 0: unknown */
 static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)   /* 1: a message (status, data 1, data 2) */
 {
     uint32_t pk;
     if (mi_r == mi_w)
         return 0;
     pk = midi_in_q[mi_r % MQ];
+    midi_rx_at = midi_in_t[mi_r % MQ];
     mi_r++;
     *st = (uint8_t)(pk >> 8);
     *d1 = (uint8_t)(pk >> 16);
