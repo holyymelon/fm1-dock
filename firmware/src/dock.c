@@ -395,7 +395,7 @@ COLD static uint32_t check_module(const hb_slot_t *sl, uint32_t lo, uint32_t hi)
         const hx_api_t *x = (const hx_api_t *)(f->base + f->desc);
         uint32_t lo = f->base, hi = f->base + f->code_size;
 #define BX_IN(p) ((uint32_t)(p) >= lo && (uint32_t)(p) < hi)
-        return x->magic == HX_MAGIC && x->abi == HX_ABI && BX_IN(x->init) && BX_IN(x->set) && BX_IN(x->poll) &&
+        return x->magic == HX_MAGIC && (x->abi == HX_ABI || x->abi == HX_ABI_OLD) && BX_IN(x->init) && BX_IN(x->set) && BX_IN(x->poll) &&
                BX_IN(x->out) && BX_IN(x->state) && BX_IN(x->kept) && BX_IN(x->stop) && BX_IN(x->diag) && BX_IN(x->tick) &&
                BX_IN(x->scan) && BX_IN(x->list) && BX_IN(x->pick) && BX_IN(x->cstatus) && BX_IN(x->rec) ? M_OK : M_BAD_HEAD;
 #undef BX_IN
@@ -853,7 +853,7 @@ static volatile uint8_t hx_live;                /* its TIMER5 and audio ISR part
 static uint8_t hx_built;                        /* the image has HX (the list's BLUETOOTH line); tools/build.py --no-ble: not */
 static uint8_t ble_rec[4 + HX_KEPT];            /* the settings record: [0] ON, then HX's (its address, the trims copy) */
 static int ble_flash_read(uint32_t off, void *dst, uint32_t n) { return flash_ok ? st_read(off, dst, n) : -1; }
-static int ble_midi_in(uint32_t pkt)            /* TIMER5: the USB-MIDI ring's other producer, in the same ISR */
+static int ble_midi_in_at(uint32_t pkt, uint32_t at)   /* TIMER5: the USB-MIDI ring's other producer, in the same ISR */
 {
     uint32_t st = (pkt >> 8) & 0xFFu;
     if ((pkt & 15u) == 0xFu && (st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu)) {
@@ -863,12 +863,13 @@ static int ble_midi_in(uint32_t pkt)            /* TIMER5: the USB-MIDI ring's o
     if (mi_w - mi_r >= MQ)
         return 0;
     midi_in_q[mi_w % MQ] = pkt;
-    midi_in_t[mi_w % MQ] = fm1_ticks();         /* (when: hb_host_t midi_when) */
+    midi_in_t[mi_w % MQ] = at;                  /* (when: hb_host_t midi_when) */
     RING_PUBLISH();
     mi_w++;
     return 1;
 }
-static const hx_host_t hx_host = {ble_flash_read, ble_midi_in, BOARD_SMK37 ? HB_BOARD_SMK37 : HB_BOARD_FM1};
+static int ble_midi_in(uint32_t pkt) { return ble_midi_in_at(pkt, fm1_ticks()); }   /* (HX ABI 4: as TIMER5 takes it) */
+static const hx_host_t hx_host = {ble_flash_read, ble_midi_in, BOARD_SMK37 ? HB_BOARD_SMK37 : HB_BOARD_FM1, ble_midi_in_at};
 static void ble_out(uint32_t pkt)
 {
 #if BOARD_SMK37

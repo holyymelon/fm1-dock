@@ -36,7 +36,7 @@
 #define BMQ 64u
 #define ADDR_KEPT 0xA5u                         /* kept[6]: kept[0..5] is the address */
 static const hx_host_t *host;
-static uint32_t in_q[BMQ], out_q[BMQ], out_ms[BMQ];
+static uint32_t in_q[BMQ], out_q[BMQ], out_ms[BMQ], in_t[BMQ];   /* (in_t: when each came, fm1_ticks) */
 static volatile uint32_t in_w, in_r, out_w, out_r, hx_ms;
 static volatile uint8_t out_on, release;
 static uint8_t was_conn, on, up, rf_src, held_boot, kept_new;
@@ -82,6 +82,7 @@ BLE_API void ble_app_midi_in(uint32_t pkt, uint16_t ts, uint16_t last_ts)
     if (in_w - in_r >= BMQ)
         return;
     in_q[in_w % BMQ] = pkt;
+    in_t[in_w % BMQ] = fm1_ticks();             /* (the BLE interrupt: as it came, a render running or not) */
     RING_PUBLISH();
     in_w++;
 }
@@ -123,7 +124,7 @@ static void hx_poll(void)                       /* TIMER5, 2 kHz */
     }
     while (in_r != in_w) {
         RING_PUBLISH();
-        if (!host->midi_in(in_q[in_r % BMQ]))
+        if (!host->midi_in_at(in_q[in_r % BMQ], in_t[in_r % BMQ]))
             return;                             /* the host's ring is full: the next tick */
         note_seen(in_q[in_r % BMQ]);
         RING_PUBLISH();

@@ -23,7 +23,8 @@
 #include <stdint.h>
 
 #define HX_MAGIC 0x31584248u                    /* "HBX1" */
-#define HX_ABI 4u                               /* 4: DEVICES (connecting out, hx_dev.c) */
+#define HX_ABI 5u                               /* 4: DEVICES (connecting out, hx_dev.c); 5: midi_in_at (when each came) */
+#define HX_ABI_OLD 4u                           /* (the host takes a 4 too: its messages stamped as TIMER5 takes them) */
 #define HX_DIAG_N 6u                            /* (ABI 3) diag's words */
 /* (fm1-dock) the two BLE interrupts' priority: above the audio (3) and TIMER5 (4). Stock's 2 is
  * below both: the audio interrupt (a module's render, and with two cores the wait for core 1's job) held a
@@ -77,6 +78,8 @@ typedef struct {
     int (*midi_in)(uint32_t pkt);               /* TIMER5: into the host's MIDI ring -> 1 taken */
     uint32_t board;                             /* (ABI 4) hb_module.h HB_BOARD_*: on the SMK-37 the host finds the
                                                  * radio's trims in its stock VM and gives HX the copy (kept[8..]) */
+    int (*midi_in_at)(uint32_t pkt, uint32_t ticks);   /* (ABI 5) midi_in, with when it came: the BLE interrupt's
+                                                 * fm1_ticks (above the audio's: on time while a render runs) */
 } hx_host_t;
 
 typedef struct {
