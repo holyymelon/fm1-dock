@@ -1,0 +1,30 @@
+build:
+total 3048
+drwxr-xr-x  4 runner runner    4096 Dec  4 09:49 .
+drwxr-xr-x 14 runner runner    4096 Dec  4 09:49 ..
+-rw-r--r--  1 runner runner     316 Dec  4 09:49 c1text.bin
+-rw-r--r--  1 runner runner     548 Dec  4 09:49 crt0.o
+-rw-r--r--  1 runner runner      88 Dec  4 09:49 data.bin
+-rw-r--r--  1 runner runner  200716 Dec  4 09:49 dock.o
+-rw-r--r--  1 runner runner     716 Dec  4 09:49 fm1_cpu1.o
+-rw-r--r--  1 runner runner     604 Dec  4 09:49 fm1_isr.o
+-rw-r--r--  1 runner runner    2888 Dec  4 09:49 fm1_vec.o
+-rw-r--r--  1 runner runner   80472 Dec  4 09:49 host.bin
+drwxr-xr-x  2 runner runner    4096 Dec  4 09:49 loader
+drwxr-xr-x  3 runner runner    4096 Dec  4 09:49 modules
+-rw-r--r--  1 runner runner    2940 Dec  4 09:49 ramtext.bin
+-rw-r--r--  1 runner runner    3948 Dec  4 09:49 sine_builtin.o
+-rw-r--r--  1 runner runner   77128 Dec  4 09:49 text.bin
+-rw-r--r--  1 runner runner  381440 Dec  4 09:49 workorder.bin
+-rw-r--r--  1 runner runner 1190433 Dec  4 09:49 workorder.dis
+-rwxr-xr-x  1 runner runner   99684 Dec  4 09:49 workorder.elf
+-rw-r--r--  1 runner runner  611109 Dec  4 09:49 workorder.fwsc
+-rw-r--r--  1 runner runner   28594 Dec  4 09:49 workorder.syms
+-rw-r--r--  1 runner runner  381728 Dec  4 09:49 workorder_xip.bin
+
+build/modules:
+total 304
+drwxr-xr-x 3 runner runner   4096 Dec  4 09:49 .
+drwxr-xr-x 4 runner runner   4096 Dec  4 09:49 ..
+drwxr-xr-x 2 runner runner   4096 Dec  4 09:49 workorder
+-rw-r--r-- 1 runner runner 295712 Dec  4 09:49 workorder.dock
