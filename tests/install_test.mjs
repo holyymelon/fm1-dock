@@ -5,9 +5,9 @@
 //   node tests/install_test.mjs [DIR [TRYIT_DIR]]      (TRYIT_DIR: tools/tryit.py's OUT)
 import { readFileSync, existsSync } from "node:fs";
 import { checkPackage, packageDamage, logicalImage, productOf, installOn, entryFor, addModule, playTune, tuneSteps,
-  inspectDevice, removeModule } from "../docs/install/fm1install.js";
+  inspectDevice, removeModule, packageEnd, backupPresets, restorePresets, deletePresets, importFile } from "../docs/install/fm1install.js";
 import { pack7, unpack7, Updater, sameKeyboard } from "../docs/install/fm1ota.js";
-import { frame, parse, moduleInfo, crc32, CMD } from "../docs/dock.js";
+import { Dock, frame, parse, moduleInfo, crc32, CMD, hbkPack, hbkUnpack } from "../docs/dock.js";
 
 let failed = 0;
 const ok = (c, what) => { console.log(`${c ? "ok  " : "FAIL"} ${what}`); if (!c) failed++; };
@@ -72,6 +72,7 @@ class FakeFM1 {
       this.upgrades++;
       this.queue = this.identity.startsWith("ota-")
         ? [...Array.from({ length: Math.ceil(this.image.length / 512) }, (_, k) => [k * 512, Math.min(512, this.image.length - k * 512)]), [0xF0000000, 8]]
+        : this.refuseAt ? [[0, 64], [0xF2000000, 8]]  // (fm1-dock's ota_keep_check: add-ons where the package goes)
         : [[0, 64], [0x40, 160], [0x1000, 512], [0xE0000000, 8]];
       this.next();
     } else if (this.waiting) {
@@ -141,6 +142,12 @@ const yes = async () => true, no = async () => false;
   ok(e && e.code === "model", "another device than an FM-1: refused (model)");
 }
 ok(productOf(new Uint8Array(0x400).fill(0x7D)) === "", "productOf: no marker bytes, no identity");
+{
+  const dev = new FakeFM1(image, "FM-1_921", "FM-1_922");
+  dev.refuseAt = true;
+  const e = await reject(installOn(dev.access, pkg, "fm1-dock", yes, () => {}));
+  ok(e && e.code === "addons" && dev.served === 1, "the FM-1 refuses the package (add-ons where it goes, its read of 0xF2000000): addons");
+}
 
 // ------------------------------------------------------------------ the SMK-37 ---
 const smkPkg = { product: "SMK-37 Pro_921", image };
@@ -194,8 +201,13 @@ ok(sameKeyboard("ota-SMK-37 Elite", "SMK-37 Pro") && !sameKeyboard("FM-1", "SMK-
 // ------------------------------------------------------------------ a module into fm1-dock ---
 // an FM-1 running fm1-dock (firmware/src/dock.c's deploys, as docs/dock.js speaks them), on WebMIDI
 class FakeDock {
-  constructor({ abi = 2, modules = ["SINE", "CS-1"], name = "Felucca", cur = 0, refuse = 0, largest = 400000 } = {}) {
-    this.largest = largest;
+  // info: INFO's answer: null none (fm1-dock 0.8 and before: silent here), "bad" a bad-message reply (as dock.c's
+  // default), else the record (dock.c info_fill)
+  constructor({ abi = 2, modules = ["SINE", "CS-1"], name = "Felucca", cur = 0, refuse = 0, largest = 400000, info = null, at = {}, banks = null, fx = 0, effects = [] } = {}) {
+    this.fx = fx; this.effects = effects;      // fx: the effects' ABI in HELLO (0: an fm1-dock before them); effects: those added
+    // banks: null an fm1-dock before the bank commands (bad message), else its 9 slots: { name, idx, data } or null
+    this.banks = banks && Array.from({ length: 9 }, (_, i) => banks[i] || null);
+    this.largest = largest; this.info = info; this.at = at;   // at: a module's XIP address in LIST (0: none)
     this.abi = abi; this.mods = modules; this.got = null; this.committed = null; this.frames = 0;
     this.cur = cur; this.refuse = refuse; this.tune = null; this.played = null;
     const listeners = new Set();
@@ -207,11 +219,21 @@ class FakeDock {
     this.access = { inputs: map(this.input), outputs: map(this.output) };
   }
   rx(f) {
-    const r = parse(Uint8Array.from(f)), d = r.d;
+    const r = parse(Uint8Array.from(f));
+    if (!r) return;                             // (not fm1-dock's frame: the updater's handshake, unanswered here)
+    const d = r.d;
     const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
-    if (r.cmd === CMD.HELLO) this.reply(r.cmd, r.seq, [0, 1, this.abi, this.mods.length, this.cur, 0, 0, 0, ...u32(this.largest), ...u32(500000), ...u32(300000), ...new Array(16).fill(0), ...u32(this.logText.length), ...new Array(4).fill(0)]);
-    else if (r.cmd === CMD.LIST) {
-      this.mods.forEach((n, i) => this.reply(r.cmd, r.seq, [0, i, 0, 2, ...u32(1), ...u32(1000), ...u32(0), ...new TextEncoder().encode(n.padEnd(24, "\0"))]));
+    if (r.cmd === CMD.HELLO) this.reply(r.cmd, r.seq, [0, 1, this.abi, this.mods.length, this.cur, 0, this.fx, 0, ...u32(this.largest), ...u32(500000), ...u32(300000), ...new Array(16).fill(0), ...u32(this.logText.length), ...new Array(4).fill(0)]);
+    else if (r.cmd === CMD.INFO && this.info === "bad") this.reply(r.cmd, r.seq, [10]);
+    else if (r.cmd === CMD.INFO && this.info) {
+      const b = new Array(88).fill(0), str = (o, s) => [...new TextEncoder().encode(s)].forEach((c, k) => { b[o + k] = c; });
+      b.splice(1, 11, 1, 1, 3, 1, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0xC6);
+      [[12, 0xEB6014], [16, this.largest + 4096], [20, this.largest], [24, 0x44000], [28, 9000], [32, 360]].forEach(([o, v]) => b.splice(o, 4, ...u32(v)));
+      str(36, "AC791N"); str(44, this.info.version); str(60, this.info.build); str(72, "SMK-37 Pro");
+      this.reply(r.cmd, r.seq, b);
+    } else if (r.cmd === CMD.LIST) {
+      this.mods.forEach((n, i) => this.reply(r.cmd, r.seq, [0, i, 0, 2, ...u32(1), ...u32(1000), ...u32(this.at[n] || 0), ...new TextEncoder().encode(n.padEnd(24, "\0"))]));
+      this.effects.forEach((n, i) => this.reply(r.cmd, r.seq, [0, 0x80 | i, 0, 4, ...u32(1), ...u32(800), ...u32(0x02092000), ...new TextEncoder().encode(n.padEnd(24, "\0"))]));
       this.reply(r.cmd, r.seq, [0, 0xff]);
     } else if (r.cmd === CMD.BEGIN) {
       const len = d[0] | (d[1] << 8) | (d[2] << 16) | (d[3] << 24);
@@ -228,19 +250,59 @@ class FakeDock {
       this.reply(r.cmd, r.seq, [i >= 0 ? 0 : 9]);
     } else if (r.cmd === CMD.MODULE) {
       const rd = (o) => (d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)) >>> 0;
+      if (this.mods[this.cur] === "FM6") {        // a file of its own (importFile): kept, or what refuse says at the end
+        if (d[0] === 0x42) this.file = new Uint8Array(rd(1));
+        else if (d[0] === 0x44) this.file.set(d.subarray(5), rd(1));
+        else { this.ends = (this.ends || 0) + 1; this.reply(r.cmd, r.seq, this.refuse ? [11, this.refuse] : [0]); return; }
+        this.reply(r.cmd, r.seq, [0]);
+        return;
+      }
       if (this.mods[this.cur] !== "FM-1 SID") { this.reply(r.cmd, r.seq, [9]); return; }
       if (this.refuse) { this.reply(r.cmd, r.seq, [11, this.refuse]); return; }
       if (d[0] === 0x42) this.tune = { bytes: new Uint8Array(rd(1)), song: rd(5) };
       else if (d[0] === 0x44) this.tune.bytes.set(d.subarray(5), rd(1));
       else if (d[0] === 0x45) this.played = this.tune;
       this.reply(r.cmd, r.seq, [0]);
+    } else if (r.cmd >= CMD.BANKS && r.cmd <= CMD.BANK_ERASE) {
+      const rd = (o) => (d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)) >>> 0;
+      const key = (b) => (crc32(new TextEncoder().encode(b.name)) ^ (b.idx ? 0x5B000000 | b.idx : 0)) >>> 0;
+      const str = (o) => new TextDecoder().decode(d.subarray(o, o + 24)).split("\0")[0];
+      if (!this.banks) this.reply(r.cmd, r.seq, [10]);
+      else if (r.cmd === CMD.BANKS) {
+        this.banks.forEach((b, i) => b && this.reply(r.cmd, r.seq, [0, i, this.mods.includes(b.name) ? this.mods.indexOf(b.name) : 0xff, 0,
+          ...u32(key(b)), ...u32(b.data.length), ...u32(crc32(b.data)), ...u32(b.idx), ...new TextEncoder().encode(b.name.padEnd(24, "\0"))]));
+        this.reply(r.cmd, r.seq, [0, 0xff, 9, this.banks.filter((b) => !b || !this.mods.includes(b.name)).length]);
+      } else if (r.cmd === CMD.BANK_READ) {
+        const b = this.banks[d[0]], from = rd(4);
+        this.reply(r.cmd, r.seq, b && from < b.data.length ? [0, d[0], 0, 0, ...u32(from), ...b.data.subarray(from, from + 240)] : [9]);
+      } else if (r.cmd === CMD.BANK_WRITE) {
+        if (d[0] === 0x42) {
+          this.bw = this.mods.includes(str(12)) ? { name: str(12), idx: d[2] | d[3] << 8, data: new Uint8Array(rd(4)), crc: rd(8) } : null;
+          this.reply(r.cmd, r.seq, [this.bw ? 0 : 9, 0x42]);
+        } else if (d[0] === 0x44) {
+          this.bw.data.set(d.subarray(8), rd(4));
+          this.reply(r.cmd, r.seq, [0, 0x44, 0, 0, ...u32(rd(4))]);
+        } else {
+          const b = this.bw;
+          let i = this.banks.findIndex((x) => x && x.name === b.name && x.idx === b.idx);
+          if (i < 0) i = this.banks.findIndex((x) => !x);
+          if (crc32(b.data) !== b.crc) this.reply(r.cmd, r.seq, [1, 0x45]);
+          else if (i < 0) this.reply(r.cmd, r.seq, [4, 0x45]);
+          else { this.banks[i] = { name: b.name, idx: b.idx, data: b.data }; this.reply(r.cmd, r.seq, [0, 0x45]); }
+        }
+      } else {
+        const b = this.banks[d[0]];
+        if (b && key(b) === rd(4)) this.banks[d[0]] = null;
+        this.reply(r.cmd, r.seq, [b && key(b) === rd(4) ? 0 : 9]);
+      }
     } else if (r.cmd === CMD.LOG) {
       const from = d[0] | (d[1] << 8) | (d[2] << 16) | (d[3] << 24), w = this.logText.length;
       const chunk = [...new TextEncoder().encode(this.logText.slice(from, from + 180))];
       this.reply(r.cmd, r.seq, [0, 0, 0, 0, ...u32(w), ...u32(from), ...chunk]);
     } else if (r.cmd === CMD.DELETE) {
-      const name = new TextDecoder().decode(d.subarray(0, 24)).split("\0")[0], i = this.mods.indexOf(name);
-      if (i >= 0) { this.mods = this.mods.filter((m) => m !== name); this.deleted = name; }
+      const name = new TextDecoder().decode(d.subarray(0, 24)).split("\0")[0];
+      const i = this.mods.includes(name) || this.effects.includes(name) ? 0 : -1;
+      if (i >= 0) { this.mods = this.mods.filter((m) => m !== name); this.effects = this.effects.filter((m) => m !== name); this.deleted = name; }
       this.reply(r.cmd, r.seq, [i >= 0 ? 0 : 9]);
     } else if (r.cmd === CMD.COMMIT) {
       const good = crc32(this.got) === this.crc;
@@ -256,24 +318,52 @@ if (dir && existsSync(`${dir}/index.json`)) {
     const blob = new Uint8Array(readFileSync(`${dir}/${entry.file}`));
     const mod = { blob, info: moduleInfo(blob) };
     ok(mod.info.name === entry.name && mod.info.abi === entry.abi, `${id}: ${entry.file} is the module ${entry.name}, ABI ${entry.abi}`);
-    const dev = new FakeDock();
+    const fx = mod.info.fx ? 1 : 0;             // (an effect: the dock has effects, and lists it as one)
+    const dev = new FakeDock({ fx });
     const asked = [];
     const got = await addModule(dev.access, mod, async (q) => { asked.push(q); return true; }, () => {});
     ok(got === entry.name && dev.committed && eq(Array.from(dev.committed), Array.from(blob)),
       `${id}: added to fm1-dock, every byte as in the file (${dev.frames} frames; asked "${asked[0]}")`);
-    const dev2 = new FakeDock({ modules: ["SINE", entry.name] });
+    const dev2 = new FakeDock(fx ? { fx, effects: [entry.name] } : { modules: ["SINE", entry.name] });
     const asked2 = [];
     await addModule(dev2.access, mod, async (q) => { asked2.push(q); return true; }, () => {});
     ok(/^Update/.test(asked2[0]), `${id}: already there: asks to update it`);
-    const dev3 = new FakeDock();
+    const dev3 = new FakeDock({ fx });
     ok(await addModule(dev3.access, mod, no, () => {}) === null && !dev3.got, `${id}: Cancel: nothing sent after the question`);
-    const e = await reject(addModule(new FakeDock({ abi: 1 }).access, mod, yes, () => {}));
+    const e = await reject(addModule(new FakeDock({ abi: 1, fx }).access, mod, yes, () => {}));
     ok(e && e.code === "abi", `${id}: an fm1-dock of another ABI: refused`);
-    const dev4 = new FakeDock({ largest: blob.length - 1 }), asked4 = [];
+    const dev4 = new FakeDock({ modules: ["SINE"], fx, largest: blob.length - 1 }), asked4 = [];
     const e4 = await reject(addModule(dev4.access, mod, async (q) => { asked4.push(q); return true; }, () => {}));
     ok(e4 && e4.code === "space" && !asked4.length && !dev4.got, `${id}: no room in fm1-dock: said so, nothing sent ("${e4 && e4.message}")`);
   }
 }
+// ------------------------------------------------------------------ fm1-dock's add-ons in the image's room ---
+// an FM-1 running fm1-dock, both its updater (FakeFM1) and its deploys (FakeDock) on one port pair
+function withDock(fm1, dock) {
+  const send = fm1.output.send, ls = new Set();
+  fm1.output.send = (d) => { if (d[1] === 0x7D) dock.rx(Uint8Array.from(d)); else send(d); };
+  fm1.input.addEventListener = (_, f) => ls.add(f);
+  fm1.input.removeEventListener = (_, f) => ls.delete(f);
+  dock.reply = (cmd, seq, d) => { const m = frame(cmd | 0x40, seq, Uint8Array.from(d)); setTimeout(() => ls.forEach((f) => f({ data: m })), 0); };
+  return fm1.access;
+}
+{
+  const XIP = (off) => 0x02000000 + off - 0x4000;
+  const dev = new FakeFM1(image, "FM-1_921", "FM-1_922");
+  const access = withDock(dev, new FakeDock({ modules: ["SINE", "B3 ORGAN", "PROPHET"], at: { "B3 ORGAN": XIP(0x96000), PROPHET: XIP(0x40000) } }));
+  const e = await reject(installOn(access, pkg, "fm1-dock", yes, () => {}));
+  ok(e && e.code === "addons" && e.message === "PROPHET." && dev.upgrades === 0,
+    `an add-on in the image's room where the package goes: refused before anything is sent (${e && e.message})`);
+  const dev2 = new FakeFM1(image, "FM-1_921", "FM-1_922");
+  const access2 = withDock(dev2, new FakeDock({ modules: ["SINE", "B3 ORGAN"], at: { "B3 ORGAN": XIP(0x96000) } }));
+  const got = await installOn(access2, pkg, "fm1-dock", yes, () => {});
+  ok(got === "FM-1_922" && dev2.bad === 0, "add-ons in the plain area only (0.9 and before): installed as before");
+}
+for (const [f, want] of (process.env.FM1_ROOM_PKGS || "").split(",").filter(Boolean).map((x) => x.split("="))) {
+  const end = packageEnd(logicalImage(new Uint8Array(readFileSync(f))));
+  ok(end === Number(want), `${f}: its end ${end.toString(16)} (the loader's: ${Number(want).toString(16)})`);
+}
+
 // ------------------------------------------------------------------ a tune to FM-1 SID ---
 {
   const tune = Uint8Array.from({ length: 4700 }, (_, i) => (i * 13) & 0xFF);
@@ -301,6 +391,104 @@ if (dir && existsSync(`${dir}/index.json`)) {
   ok(e && e.code === "nodock", "no FM-1 running fm1-dock: nodock");
 }
 
+// ------------------------------------------------------------------ effects (add-ons of another kind) ---
+{
+  const blob = new Uint8Array(900);
+  const fxmod = { blob, info: { abi: 2, name: "CHORUS", fx: true } };
+  const e = await reject(addModule(new FakeDock({ modules: ["SINE", "CS-1"] }).access, fxmod, yes, () => {}));
+  ok(e && e.code === "nofx", "an effect to an fm1-dock before effects: refused (nofx), nothing sent");
+  const dev = new FakeDock({ modules: ["SINE", "CS-1"], fx: 1, effects: ["DELAY"] });
+  const seen = await inspectDevice(dev.access);
+  const fx = seen.dock.modules.find((m) => m.name === "DELAY");
+  ok(seen.dock.hello.fx === 1 && fx && fx.kind === "effect" && fx.index === 0x80 && seen.dock.modules.length === 3,
+    "inspectDevice: an added effect is in the list, as an effect, after the synths");
+  ok(await removeModule(dev.access, "DELAY", yes) === "done" && dev.deleted === "DELAY" && !dev.effects.length, "removeModule: an effect is removed as a synth is");
+}
+
+// ------------------------------------------------------------------ a synth's own file (FM6: DX7 SysEx) ---
+{
+  const syx = Uint8Array.from({ length: 4104 }, (_, i) => (i === 0 ? 0xf0 : i === 4103 ? 0xf7 : i & 127));
+  const dev = new FakeDock({ modules: ["SINE", "FM6"], cur: 1 });
+  ok(await importFile(dev.access, "FM6", syx, no) === null && !dev.file, "importFile: Cancel at the question: nothing sent");
+  ok(await importFile(dev.access, "FM6", syx, yes) === "kept" && eq(Array.from(dev.file), Array.from(syx)) && dev.ends === 1,
+    "importFile: the file's bytes to the synth as they are, the end asked once");
+  const full = await importFile(new FakeDock({ modules: ["SINE", "FM6"], cur: 1, refuse: 6 }).access, "FM6", syx, yes);
+  ok(full === "notkept", "importFile: the synth plays it but could not keep it (6): said, not an error");
+  const e1 = await reject(importFile(new FakeDock({ modules: ["SINE", "FM6"], cur: 1, refuse: 2 }).access, "FM6", syx, yes));
+  ok(e1 && e1.code === "import" && /no sound of its kind/.test(e1.message), "importFile: a file without its sounds: the reason in words");
+  const e2 = await reject(importFile(dev.access, "FM6", Uint8Array.of(0x4d, 0x54), yes));
+  ok(e2 && e2.code === "import", "importFile: not a SysEx file: refused before the device is asked");
+  const e3 = await reject(importFile(new FakeDock({ modules: ["SINE"] }).access, "FM6", syx, yes));
+  ok(e3 && e3.code === "notadded", "importFile: the synth is not on the device: notadded");
+  const old = new FakeDock({ modules: ["SINE", "FM6"], cur: 1 });
+  const orx = old.rx.bind(old);
+  old.rx = (f) => { orx(f); const r = parse(Uint8Array.from(f)); if (r && r.cmd === CMD.MODULE && r.d[0] === 0x45) old.logText += "900 fm6: voices not kept, no flash bank free\n"; };
+  ok(await importFile(old.access, "FM6", syx, yes) === "notkept", "importFile: an older FM6 answers done, its log says not kept: not kept");
+  const big = await reject(importFile(dev.access, "FM6", new Uint8Array(70000).fill(0xf0), yes));
+  ok(big && big.code === "import" && /too big/.test(big.message), "importFile: a file bigger than any synth takes: refused before the device is asked");
+  const sw = new FakeDock({ modules: ["SINE", "FM6"], cur: 0 });
+  ok(await importFile(sw.access, "FM6", syx, yes) === "kept" && sw.cur === 1, "importFile: another synth plays: switched to it first");
+}
+
+// ------------------------------------------------------------------ COMMIT's answer lost ---
+{
+  const b = new Uint8Array(100), w = (o, v) => [0, 8, 16, 24].forEach((s, i) => { b[o + i] = (v >>> s) & 255; });
+  w(0, 0x52425248); w(4, 2); [..."LOSTMOD"].forEach((c, i) => { b[12 + i] = c.charCodeAt(0); }); w(36, 1); w(40, 900); w(44, 100);
+  for (const there of [true, false]) {
+    const dev = new FakeDock({ modules: ["SINE", "LOSTMOD"] });   // (an older copy of it there)
+    dev.logText += "800 deploy: done\n";            // (and that one's deploy in the log)
+    const rx = dev.rx.bind(dev);
+    dev.rx = (f) => { const r = parse(Uint8Array.from(f)); if (r && r.cmd === CMD.COMMIT) { dev.logText += there ? "900 deploy: done\n" : "900 deploy failed 00000004\n"; } else rx(f); };
+    const dock = new Dock(dev.input, dev.output);
+    dock.commitWait = 50;
+    const r = await dock.deploy(b).catch((e) => e);
+    ok(there ? r.info && r.info.name === "LOSTMOD" : r instanceof Error, there ? "deploy: COMMIT's answer lost, the log says done: done"
+      : "deploy: no answer and the log says failed: an error, though an older copy is there");
+    dock.close();
+  }
+}
+
+// ------------------------------------------------------------------ the presets (the banks) ---
+{
+  const bytes = (n, k) => Uint8Array.from({ length: n }, (_, i) => (i * 7 + k) & 255);
+  const a = new FakeDock({ modules: ["SINE", "CS-1", "FM-106"], banks: [{ name: "CS-1", idx: 0, data: bytes(4096, 1) },
+    { name: "FM-106", idx: 1, data: bytes(8176, 2) }, { name: "FM-106", idx: 2, data: bytes(300, 3) }, { name: "GONE", idx: 0, data: bytes(64, 4) }] });
+  const seen = await inspectDevice(a.access);
+  ok(seen.dock.banks && seen.dock.banks.banks.length === 4 && seen.dock.banks.slots === 9 && seen.dock.banks.banks[3].name === null
+    && seen.dock.banks.banks[1].name === "FM-106" && seen.dock.banks.banks[1].idx === 1,
+    "inspectDevice: the banks in use, each its synth's (one of a synth that is not on the device)");
+  const all = await backupPresets(a.access);
+  const ent = hbkUnpack(all.bytes);
+  ok(all.banks === 3 && all.left === 1 && eq(all.names, ["CS-1", "FM-106"]) && ent.length === 3 && ent[1].name === "FM-106" && ent[1].idx === 1
+    && eq(Array.from(ent[1].data), Array.from(bytes(8176, 2))) && ent[0].version === 1,
+    "backupPresets: every synth's banks in a .hbk, their bytes as the device has them; the orphan left out and counted");
+  const one = await backupPresets(a.access, "CS-1");
+  ok(one.banks === 1 && hbkUnpack(one.bytes)[0].name === "CS-1", "backupPresets of one synth: only its banks");
+
+  // onto another unit: FM-106 there has other banks (idx 1 and 3), CS-1 is not there
+  const b = new FakeDock({ modules: ["SINE", "FM-106"], banks: [{ name: "FM-106", idx: 1, data: bytes(100, 9) }, { name: "FM-106", idx: 3, data: bytes(100, 8) }] });
+  ok(await restorePresets(b.access, all.bytes, no) === null && b.banks[0].data.length === 100, "restorePresets: Cancel at the question: nothing written");
+  const r = await restorePresets(b.access, all.bytes, yes);
+  const got = b.banks.filter(Boolean).map((x) => `${x.name}/${x.idx}/${x.data.length}`).sort();
+  ok(r && r.banks === 2 && eq(r.names, ["FM-106"]) && eq(r.missing, ["CS-1"]) && eq(got, ["FM-106/1/8176", "FM-106/2/300"])
+    && eq(Array.from(b.banks.find((x) => x && x.idx === 1).data), Array.from(bytes(8176, 2))),
+    "restorePresets: the file's banks in place of the synth's own (a bank the file has not is gone); the synth that is not there named");
+  const e1 = await reject(restorePresets(new FakeDock({ modules: ["SINE"], banks: [] }).access, one.bytes, yes));
+  ok(e1 && e1.code === "nosynth", "restorePresets with none of the file's synths on the device: nosynth");
+  const e2 = await reject(restorePresets(b.access, all.bytes.subarray(0, 500), yes));
+  ok(e2 && e2.code === "badhbk", "restorePresets of a file cut short: badhbk, before the device is asked");
+  const full = new FakeDock({ modules: ["SINE", "CS-1", "FM-106"], banks: Array.from({ length: 9 }, (_, i) => ({ name: "FM-106", idx: i + 1, data: bytes(10, i) })) });
+  const e3 = await reject(restorePresets(full.access, one.bytes, yes));
+  ok(e3 && e3.code === "bank" && /no bank free/.test(e3.message), "restorePresets with no bank free: said so");
+
+  ok(await deletePresets(a.access, "FM-106", no) === null && a.banks.filter(Boolean).length === 4, "deletePresets: Cancel: nothing deleted");
+  ok(await deletePresets(a.access, "FM-106", yes) === 2 && a.banks.filter(Boolean).map((x) => x.name).join() === "CS-1,GONE", "deletePresets: the synth's banks given back");
+  ok(await deletePresets(a.access, null, yes) === 1 && a.banks.filter(Boolean).map((x) => x.name).join() === "CS-1", "deletePresets of the orphans: only those");
+  const old = new FakeDock({ modules: ["SINE", "CS-1"] });
+  const e4 = await reject(backupPresets(old.access));
+  ok(e4 && e4.code === "nobanks" && (await inspectDevice(old.access)).dock.banks === null, "an fm1-dock before the bank commands: nobanks, and inspectDevice's banks null");
+}
+
 // ------------------------------------------------------------------ the catalog on fm1-dock's page ---
 {
   const dev = new FakeDock({ modules: ["SINE", "FM-1 SID"] });
@@ -316,6 +504,15 @@ if (dir && existsSync(`${dir}/index.json`)) {
   ok(e && e.code === "notadded", "removeModule: a name fm1-dock has not added: refused, nothing sent");
   const v = await inspectDevice(new FakeDock().access, { log: false });
   ok(v.dock && v.dock.version === null, "inspectDevice { log: false }: no log read");
+  ok(got.dock.info === null, "inspectDevice: an fm1-dock that does not answer INFO (0.8 and before): no info, the log's version");
+  const bad = await inspectDevice(new FakeDock({ info: "bad" }).access);
+  ok(bad.dock && bad.dock.info === null && bad.dock.version === "0.7", "inspectDevice: INFO answered bad message: no info, the log's version");
+  const t0 = Date.now(), inf = await inspectDevice(new FakeDock({ info: { version: "2dcbfbf+", build: "2dcbfbf+" } }).access, { log: false });
+  const i = inf.dock && inf.dock.info;
+  ok(i && inf.dock.version === "2dcbfbf+" && i.model === "SMK-37 Pro" && i.board === "smk37" && i.flashId === "EB6014" &&
+    i.flashSize === 1 << 20 && i.cores === 2 && i.soc === "AC791N" && i.mhz === 360 && i.largest === 400000 &&
+    i.bleAddr === "C6:55:44:33:22:11" && i.modRam === 0x44000,
+    `inspectDevice: INFO's record, its version without the log (${i && `${i.model}, flash ${i.flashId}, ${i.cores}CPU, BLE ${i.bleAddr}`}; ${Date.now() - t0} ms)`);
 }
 {
   const ota = await inspectDevice(new FakeFM1(image, "ota-FM-1_900", "FM-1_921").access);
@@ -350,6 +547,53 @@ if (dir && existsSync(`${dir}/index.json`)) {
     ok(after.dock.modules.filter((m) => m.kind === "deployed").map((m) => m.name).join() === "AMB-1,FOMNI",
       `demo: its list says so (free ${after.dock.hello.free} B, largest ${after.dock.hello.largest} B)`);
   }
+  // a synth with its data pack (modules.json "packs"): VECTOR37 and V37-WT, the catalog's own files
+  const V37 = new URL("../docs/modules/vector37.dock", import.meta.url), WT = new URL("../docs/modules/v37-wt.dock", import.meta.url);
+  if (existsSync(V37) && existsSync(WT)) {
+    const load = (u) => { const blob = new Uint8Array(readFileSync(u)); return { blob, info: moduleInfo(blob) }; };
+    const v37 = load(V37), wt = load(WT);
+    const names = (d) => d.deployed.map((m) => `${m.name}:${m.kind}`).join();
+    // the two (300 KiB) are more than the demo's 296 KiB: refused before anything is sent, nothing asked
+    const d1 = new Device(SCENES.fresh, image.length, "0.6", "FM-1_922"), asked1 = [];
+    const e1 = await reject(addModule(d1.access, v37, async (q) => { asked1.push(q); return true; }, () => {}, [wt]));
+    ok(e1 && e1.code === "space" && !asked1.length && !d1.deployed.length && /V37-WT/.test(e1.message),
+      `packs: a synth and its pack that do not fit together: refused up front ("${e1 && e1.message}")`);
+    // smaller stand-ins (their headers, 40 and 20 KB: the demo is slow to send): both go in, the bigger first, after one question
+    const stand = (x, n) => { const blob = Uint8Array.from({ length: n }, (_, i) => (i < 80 ? x.blob[i] : i & 255)); return { blob, info: moduleInfo(blob) }; };
+    const syn = stand(v37, 40960), pk = stand(wt, 20480);
+    const d2 = new Device(SCENES.fresh, image.length, "0.6", "FM-1_922"), asked2 = [], steps = [];
+    const got = await addModule(d2.access, syn, async (q) => { asked2.push(q); return true; }, (x, t) => steps.push([x, t]), [pk]);
+    const s2 = await inspectDevice(d2.access, { log: false });
+    ok(got === "VECTOR37" && names(d2) === "VECTOR37:2,V37-WT:6" && asked2.length === 1 && /VECTOR37 and its data pack V37-WT/.test(asked2[0]),
+      `packs: the synth, then its pack, one question ("${asked2[0]}")`);
+    ok(s2.dock.modules.some((m) => m.name === "V37-WT" && m.kind === "pack") && s2.dock.modules[s2.dock.hello.cur].name === "VECTOR37",
+      "packs: LIST says kind 6 (pack) for it, and the synth plays");
+    ok(steps.every(([x], i) => i === 0 || x >= steps[i - 1][0]) && steps.at(-1)[0] <= 1 && steps.some(([, t]) => /V37-WT \(its data pack\)/.test(t)),
+      "packs: the progress runs once over both");
+    // the pack gone (as with the tools): Add sends only the pack, not the synth again
+    ok(await removeModule(d2.access, "V37-WT", yes) === "done" && names(d2) === "VECTOR37:2", "packs: a pack removed on its own");
+    const asked3 = [], logAt = d2.logBase + d2.logText.length;
+    await addModule(d2.access, syn, async (q) => { asked3.push(q); return true; }, () => {}, [pk]);
+    const since = d2.logText.slice(Math.max(0, logAt - d2.logBase));
+    ok(names(d2) === "VECTOR37:2,V37-WT:6" && /^Add VECTOR37's data pack V37-WT/.test(asked3[0])
+      && (since.match(/receiving/g) || []).length === 1, `packs: the synth there, only its pack goes ("${asked3[0]}")`);
+    // with the pack there, an add sends only the synth
+    const asked4 = [];
+    await addModule(d2.access, syn, async (q) => { asked4.push(q); return true; }, () => {}, [pk]);
+    ok(/^Update VECTOR37 in/.test(asked4[0]) && names(d2).split(",").sort().join() === "V37-WT:6,VECTOR37:2", `packs: the pack there is not sent again ("${asked4[0]}")`);
+    // Remove: the synth and the packs named, one question
+    const asked5 = [];
+    ok(await removeModule(d2.access, "VECTOR37", async (q) => { asked5.push(q); return true; }, ["V37-WT"]) === "done" && !d2.deployed.length
+      && /VECTOR37 and its data pack V37-WT/.test(asked5[0]), `packs: removed with the synth ("${asked5[0]}")`);
+    // a pack the device refuses: the synth this add put in is deleted again
+    const d3 = new Device(SCENES.fresh, image.length, "0.6", "FM-1_922"), orig = d3.dock.bind(d3);
+    d3.dock = (r) => {
+      if (r && r.cmd === CMD.COMMIT && d3.rxd && d3.rxd.name === "V37-WT") { d3.rxd = null; d3.reply(r.cmd, r.seq, [4], 10); return; }
+      orig(r);
+    };
+    const e3 = await reject(addModule(d3.access, syn, yes, () => {}, [pk]));
+    ok(e3 && e3.code === "half" && !d3.deployed.length, `packs: its pack refused, the synth taken out again ("${e3 && e3.message}")`);
+  } else console.log("(no docs/modules/vector37.dock: the data pack checks are skipped)");
   const stock = new Device(SCENES.stock, image.length, "0.6", "FM-1_922");
   const s0 = await inspectDevice(stock.access, { log: false });
   ok(s0.identity === "FM-1_015" && !s0.dock, "demo: stock firmware, no fm1-dock");
@@ -370,6 +614,10 @@ if (dir && existsSync(`${dir}/index.json`)) {
   const b = emulatorUrl("http://localhost:8642/fm1-dock/", idx, "cs1", { embed: false });
   ok(b.href === "http://localhost:8642/fm1-emu/?fw=fm1dock&script=%2Ffm1-dock%2Ftryit%2Fcs1.txt", "try it: a built-in has a script only; the full page without embed");
   ok(emulatorUrl(page, idx, "gator") === null && emulatorUrl(page, null, "monk") === null, "try it: none for a module without files");
+  const pk = emulatorUrl(page, { ...idx, package: { file: "../fw/fm1-dock-1.0.0.fwsc", name: "fm1-dock 1.0.0" } }, "monk");
+  ok(pk.searchParams.get("package") === "https://joakimeriksson.github.io/fm1-dock/fw/fm1-dock-1.0.0.fwsc" && !pk.searchParams.has("fw")
+    && pk.searchParams.get("name") === "fm1-dock 1.0.0" && pk.searchParams.get("flash") === "/fm1-dock/tryit/monk.flash",
+    `try it: the package the flash is laid out for (the site's fw/ copy), booted by URL (${pk})`);
   const frameWin = {}, msg = (o) => ({ origin: "https://joakimeriksson.github.io", source: frameWin, data: { source: "fm1-emu", type: "tryout", ...o } });
   ok(tryOutNews(msg({ state: "playing" }), frameWin, "https://joakimeriksson.github.io").state === "playing", "try it: the emulator's news is read");
   ok(tryOutNews({ ...msg({ state: "playing" }), origin: "https://example.com" }, frameWin, "https://joakimeriksson.github.io") === null
@@ -379,12 +627,30 @@ if (dir && existsSync(`${dir}/index.json`)) {
     "try it: no tryit/index.json, no Try it");
 
   // the generated files (tools/tryit.py OUT): each script a SELECT (SAFE: the sine) of the module's name; each
-  // add-on's flash the table and the module as a deploy leaves them in an empty deploy area
+  // add-on's flash the tables and the module with its data packs as deploys leave them on an empty unit: a table per
+  // deploy (DT_A seq 1, DT_B seq 2, ...), the first in the plain area's start, the rest after it or in the image's room
+  // (index.json's package: its start and chip key), encrypted there; each one's header, place and CRC as its entry says
   const tdir = process.argv[3];
   if (tdir && existsSync(`${tdir}/index.json`)) {
     const index = JSON.parse(readFileSync(`${tdir}/index.json`, "utf8"));
-    const XIP = (off) => 0x02000000 + off - 0x4000, DP_LO = 0x96000, DT_A = 0x93000;
+    const XIP = (off) => 0x02000000 + off - 0x4000, DP_LO = 0x96000, DP_HI = 0xE0000, DT_A = 0x93000, DT_B = 0x94000, ROOM_HI = 0x93000;
+    const room = index.package && index.package.room ? [index.package.room, index.package.key] : null;
     const dv = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const sfc = (b, base, key) => {             // the SFC cipher (its own inverse), base: b's offset in the app area
+      const o = Uint8Array.from(b);
+      for (let i = 0; i < o.length; i += 32)
+        for (let k = (key ^ ((base + i) >> 2)) & 0xffff, j = i; j < Math.min(i + 32, o.length); j++) {
+          o[j] ^= k & 0xff;
+          k = ((k << 1) ^ (k & 0x8000 ? 0x1021 : 0)) & 0xffff;
+        }
+      return o;
+    };
+    const table = (t) => {                      // [seq, [[magic, xip, size, crc]]] of a valid copy, else null
+      const tv = t && dv(t), n = t ? tv.getUint32(8, true) : 0;
+      if (!t || tv.getUint32(0, true) !== 0x54444248 || n > 32 || tv.getUint32(12, true) !== crc32(t.subarray(4, 12 + 4 + 16 * n).filter((_, i) => i < 8 || i >= 12)))
+        return null;
+      return [tv.getUint32(4, true), Array.from({ length: n }, (_, i) => [0, 4, 8, 12].map((k) => tv.getUint32(16 + 16 * i + k, true)))];
+    };
     for (const [id, e] of Object.entries(index.modules)) {
       const sc = readFileSync(`${tdir}/${e.script}`, "utf8").trim();
       const m = /^(\d+):m([0-9a-f]+)$/.exec(sc);
@@ -396,23 +662,31 @@ if (dir && existsSync(`${dir}/index.json`)) {
       const raw = new Uint8Array(readFileSync(`${tdir}/${e.flash}`));
       const secs = new Map();
       for (let o = 0; o + 4100 <= raw.length; o += 4100) secs.set(dv(raw).getUint32(o, true), raw.subarray(o + 4, o + 4100));
-      const t = secs.get(DT_A), tv = t && dv(t);
-      const slot = t && t.subarray(16, 32), sv = slot && dv(slot);
-      const tableOk = t && tv.getUint32(0, true) === 0x54444248 && tv.getUint32(4, true) === 1 && tv.getUint32(8, true) === 1
-        && tv.getUint32(12, true) === crc32(Uint8Array.from([...t.subarray(4, 12), ...slot]))
-        && sv.getUint32(0, true) === 0x544f4c53 && sv.getUint32(4, true) === XIP(DP_LO);
-      const size = tableOk ? sv.getUint32(8, true) : 0;
-      const mod = new Uint8Array(Math.ceil(size / 4096) * 4096);
-      let all = tableOk;
-      for (let at = 0; at < mod.length; at += 4096) { const s = secs.get(DP_LO + at); if (s) mod.set(s, at); else all = false; }
-      const head = all && moduleInfo(mod), mv = dv(mod);
-      const n = all ? mv.getUint32(68, true) : 0, io = (80 + 4 * n + 255) & ~255;
-      const isz = head ? head.code + head.data + head.rt : 0;
-      const crcOk = all && crc32(Uint8Array.from([...mod.subarray(0, 76), ...mod.subarray(80, 80 + 4 * n), ...mod.subarray(io, io + isz)])) === mv.getUint32(76, true)
-        && mv.getUint32(76, true) === sv.getUint32(12, true);
-      ok(tableOk && all && head.name === e.module && mv.getUint32(64, true) === XIP(DP_LO) + io && crcOk && io + isz === size
-        && secs.get(0x94000) && secs.get(0x94000).every((x) => x === 0xff),
-        `try it ${id}: ${e.flash}, ${head && head.name} at ${(XIP(DP_LO)).toString(16)}, ${size} B, its table and CRC`);
+      const a = table(secs.get(DT_A)), b = table(secs.get(DT_B));
+      const last = a && (!b || a[0] > b[0]) ? a : b;             // (the copy in force: the higher sequence number)
+      const prev = last && (last === a ? b : a), blank = (s) => s && s.every((x) => x === 0xff);
+      const tablesOk = last && last[1].length === last[0] && (last[0] === 1 ? blank(secs.get(last === a ? DT_B : DT_A))
+        : prev && prev[0] === last[0] - 1 && prev[1].every((s, i) => s.join() === last[1][i].join()));
+      const names = [], places = [];
+      let all = !!tablesOk;
+      for (const [magic, x, size, crc] of tablesOk ? last[1] : []) {
+        const at = x - 0x02000000 + 0x4000, inRoom = room && at >= room[0] && at < ROOM_HI;
+        let mod = new Uint8Array(Math.ceil(size / 4096) * 4096);
+        for (let o = 0; o < mod.length; o += 4096) { const s = secs.get(at + o); if (s) mod.set(s, o); else all = false; }
+        if (!(at >= DP_LO && at + mod.length <= DP_HI) && !inRoom) all = false;
+        if (inRoom) mod = Uint8Array.from([...sfc(mod.subarray(0, size), at - 0x4000, room[1]), ...mod.subarray(size)]);
+        const head = all && moduleInfo(mod), mv = dv(mod);
+        const n = all ? mv.getUint32(68, true) : 0, io = (80 + 4 * n + 255) & ~255;
+        const isz = head ? head.code + head.data + head.rt : 0;
+        all = all && magic === 0x544f4c53 && mv.getUint32(64, true) === x + io && io + isz === size
+          && crc32(Uint8Array.from([...mod.subarray(0, 76), ...mod.subarray(80, 80 + 4 * n), ...mod.subarray(io, io + isz)])) === crc
+          && mv.getUint32(76, true) === crc;
+        names.push(head && head.name);
+        places.push(`${at.toString(16)}${inRoom ? " (room)" : ""}`);
+      }
+      const packs = (e.packs || []).length;
+      ok(tablesOk && all && names.includes(e.module) && last[1][0][1] === XIP(DP_LO) && names.length === 1 + packs,
+        `try it ${id}: ${e.flash}, ${names.join(" + ")} at ${places.join(", ")}, the tables and CRCs`);
     }
   } else console.log("(no tryit dir: its files are not checked)");
 }

@@ -16,6 +16,9 @@ enum { BTN_OCT_DOWN = 0, BTN_OCT_UP = 1, BTN_FX = 2, BTN_SEL = 3, BTN_ENV = 4, B
        BTN_GLO = 7, BTN_HOME = 8, BTN_SAVE = 9, BTN_ARP = 10, BTN_SEQ = 11, BTN_PLAY = 12, BTN_REC = 13 };
 enum { ENC_SELECT = 0, ENC_ALGORITHM = 1, ENC_KNOB1 = 2, ENC_KNOB2 = 3, ENC_KNOB3 = 4, ENC_KNOB4 = 5, ENC_PRESETS = 6 };
 #define KEY_LED(k) (14u + (k))
+#define KEY_BASE(n) do { if (HB_HOST_HAS(H, key_base)) H->key_base(n); } while (0)   /* the SMK's outer keys */
+#define KEY_NOTE(n, k, vel) hb_key_note(H, n, k, vel)   /* the note key k plays: TRANSPOSE, PLAY (255 none) */
+#define KNOB_FIRST (HB_HOST_HAS(H, board) && H->board == HB_BOARD_SMK37 ? 5u : 1u)   /* the editor's K1..K4: K5..K8 */
 static void platform_poll(void) {}
 
 /* ---- the screen (gfx.c's calls; the host draws with the same fonts) */
@@ -87,6 +90,10 @@ static void sc_render_hb(sc_synth_t *s, int32_t *out, uint32_t n)
 /* ---- settings */
 static int settings_load(void *p, uint32_t n) { return H->load(p, n); }
 static int settings_save(const void *p, uint32_t n) { H->save(p, n); return 0; }
+/* the player's own sounds (the app's SC_USER): the module's bank, so they are in the page's Presets and its backups */
+#define SC_USER 1
+static int user_load(void *p, uint32_t n) { return H->bank_load(p, n); }
+static int user_save(const void *p, uint32_t n) { return H->bank_save(p, n); }
 
 /* ---- libc.c's */
 static unsigned str_len(const char *s)

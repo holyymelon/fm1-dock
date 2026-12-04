@@ -5,6 +5,8 @@
 loader and an installable .fwsc package.
 
   tools/build.py [--release X.Y[-suffix]] [--modules cs1,scintilla,obervave] [--no-package]
+      the version (APP_VER: the boot log, OPTIONS > ABOUT) is X.Y for a release, with the source as APP_BUILD;
+      any other build's is its source: git's short hash, + with changes not committed (2dcbfbf+)
   tools/build.py --board smk37 [--model pro|elite|mke] [--release X.Y] ...
       the M-Vave SMK-37 (Pro, Elite, MKE-P37: one keyboard, three model names): fm1-dock for its panel and flash
       (-DBOARD_SMK37=1, firmware/hal/fm1_flash_map.h), identity "SMK-37 Pro_921" (the model's name), the package
@@ -25,6 +27,7 @@ The JieLi toolchain is Linux x86-64 only. JIELI_TOOLCHAIN points at it; on
 macOS (or with JIELI_DOCKER=1) each tool runs in a linux/amd64 container.
 """
 import argparse
+import atexit
 import hashlib
 import os
 import platform
@@ -33,6 +36,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -66,7 +71,17 @@ MODELS = {"pro": "SMK-37 Pro", "elite": "SMK-37 Elite", "mke": "MKE-P37"}   # sm
 BOARD_DEFS = []                     # the SMK's -D flags (the FM-1 build gets none: byte-identical)
 PRODUCT = "FM-1_921"                # fm1-dock's own, for every release (free on the Firmware Hub, 2026-10-26: 95N, as
                                     # it was, is other firmwares'); FM-1_9NN as OUR_LOADER in the installer wants
-VERSION = None                      # APP_VER for release builds
+VERSION = None                      # APP_VER for release builds (X.Y); else the source's (git_build)
+
+
+def git_build():
+    """the source the build is made from: git's short hash of HEAD, + when tracked files differ from it (as git
+    describe --dirty); "unknown" with no git or no checkout (a release's APP_BUILD, every other build's APP_VER)"""
+    try:
+        run = lambda *a: subprocess.run(["git", *a], cwd=SRC, capture_output=True, text=True, check=True).stdout.strip()
+        return run("rev-parse", "--short=7", "HEAD") + ("+" if run("status", "--porcelain", "--untracked-files=no") else "")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
 
 
 def toolchain():
@@ -80,6 +95,27 @@ def toolchain():
 def use_docker():
     native = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
     return os.environ.get("JIELI_DOCKER", "0" if native else "1") == "1"
+
+
+_box = {"id": None, "lock": threading.Lock()}
+
+
+def docker_box():
+    """one container for the whole build, started on the first call and removed at exit: `docker run` costs
+    1.6 s a call on a Mac (the emulation's start), `docker exec` into a running one a tenth of that, and a
+    build makes a few hundred calls"""
+    with _box["lock"]:
+        if _box["id"] is None:
+            extra = [x for d in os.environ.get("HB_MOUNT", "").split(os.pathsep) if d
+                     for x in ("-v", f"{Path(d).resolve()}:{Path(d).resolve()}")]
+            r = subprocess.run(["docker", "run", "-d", "--rm", "--platform", "linux/amd64", "-v", f"{SRC}:/work", *extra,
+                                "-v", f"{toolchain()}:/opt/jieli:ro", "-w", "/work", DOCKER_IMAGE, "sleep", "infinity"],
+                               capture_output=True, text=True)
+            if r.returncode:
+                raise SystemExit(f"build: docker run failed: {r.stderr.strip()}")
+            _box["id"] = r.stdout.strip()
+            atexit.register(lambda: subprocess.run(["docker", "rm", "-f", _box["id"]], capture_output=True))
+        return _box["id"]
 
 
 def tc(tool, *args):
@@ -97,16 +133,16 @@ def tc(tool, *args):
     elif tool == "cxx":
         tool, rel = "pi32v2/bin/clang++", ["-target", "pi32v2", *rel]
     if use_docker():
-        extra = [x for d in os.environ.get("HB_MOUNT", "").split(os.pathsep) if d
-                 for x in ("-v", f"{Path(d).resolve()}:{Path(d).resolve()}")]
-        cmd = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{SRC}:/work", *extra,
-               "-v", f"{toolchain()}:/opt/jieli:ro", "-w", "/work", DOCKER_IMAGE, f"/opt/jieli/{tool}", *rel]
+        cmd = ["docker", "exec", "-w", "/work", docker_box(), f"/opt/jieli/{tool}", *rel]
     else:
         cmd = [str(toolchain() / tool), *rel]
     r = subprocess.run(cmd, cwd=SRC, capture_output=True, text=True)
+    if r.returncode and use_docker() and "No such file or directory" in r.stderr:
+        time.sleep(0.5)                 # (Docker's file sharing: a file just written is not always there yet)
+        r = subprocess.run(cmd, cwd=SRC, capture_output=True, text=True)
     if r.returncode:
         sys.stderr.write(r.stdout + r.stderr)
-        raise SystemExit(f"build: {tool} failed")
+        raise SystemExit(f"build: {tool} failed: {' '.join(rel)}")
     if r.stderr.strip():
         sys.stderr.write(r.stderr)
     return r.stdout
@@ -182,39 +218,32 @@ def build_loader():
 APP = "fm1-dock"                    # the outputs' name (--name) (build/fm1-dock.bin, .fwsc, .syms, ...)
 HOST = "dock"
 PACKAGE = ["cs1", "scintilla", "obervave"]   # the modules in the package (all of modules/ no longer fits its app slot)                       # the host's source: firmware/src/dock.c
-SLOT_TABLE = 0x02030000             # firmware/src/dock.c HB_TABLE_AT (flash 0x34000)
-SLOT_FIRST = SLOT_TABLE + 0x1000
-HX_XIP = 0x02084000                 # firmware/src/ble/hx.h HX_AT (flash 0x88000): BLE-MIDI, a unit of its own (SMK-37: main)
-HX_SIZE = 0xA000
+SLOT_TABLE = 0x02014000             # firmware/src/dock.c HB_TABLE_AT (flash 0x18000), both boards
+HX_XIP = 0x02015000                 # firmware/src/ble/hx.h HX_AT (flash 0x19000): BLE-MIDI, a unit of its own, after the table
+HX_SIZE = 0x10000
 
 
 def build_app():
     flags = [*CFLAGS, *BOARD_DEFS, "-Ifirmware/hal", "-Ifirmware/src", "-Ifirmware/gen", "-Ifirmware/dock",
-             f'-DFELUCCA_ID="{PRODUCT}"', f'-DAPP_VER="{VERSION or "0.0"}"', *(["-DHB_BOOT_SLOT=1"] if BOOT_SLOT else []),
+             f'-DFELUCCA_ID="{PRODUCT}"', f'-DAPP_VER="{VERSION or git_build()}"',
+             *([f'-DAPP_BUILD="{git_build()}"'] if VERSION else []),
              *([f'-DAPP_NAME="{APP_NAME}"'] if APP_NAME else []), *(["-DHB_SOLO=1"] if SOLO else [])]
     cmds = [("cc", "-c", FW / "crt0.S", "-o", OUT / "crt0.o"),
             ("cc", "-c", FW / "hal" / "fm1_vec.S", "-o", OUT / "fm1_vec.o"),
             ("cc", "-c", FW / "hal" / "fm1_isr.S", "-o", OUT / "fm1_isr.o"),
             ("cc", "-c", FW / "hal" / "fm1_cpu1.S", "-o", OUT / "fm1_cpu1.o"),
             ("cc", *flags, "-c", FW / "src" / f"{HOST}.c", "-o", OUT / f"{HOST}.o"),
-            ("cc", *flags, "-Ifirmware/src/ble", "-c", FW / "src" / "ble" / "hx.c", "-o", OUT / "hx.o"),
             # the fallback sound: modules/sine as part of the host (its descriptor renamed)
             ("cc", *CFLAGS, "-Ifirmware/dock", "-DHB_DESC=const hb_module_t hb_builtin_sine",
              "-c", SRC / "modules" / "sine" / "sine.c", "-o", OUT / "sine_builtin.o")]
     tc_all(*cmds)
     elf = OUT / f"{APP}.elf"
     ld = FW / "app.ld"
-    if HX_XIP != 0x02084000:                    # (the SMK-37: app.ld with HX at its place there)
-        ld = OUT / f"app-{BOARD}.ld"
-        t = (FW / "app.ld").read_text()
-        ld.write_text(t.replace("ORIGIN = 0x02084000", f"ORIGIN = {HX_XIP:#010x}"))
     tc("pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o",
-       OUT / "fm1_isr.o", OUT / "fm1_cpu1.o", OUT / f"{HOST}.o", OUT / "hx.o", OUT / "sine_builtin.o", "-o", elf)
-    for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin", "hx_text.bin", "hx_data.bin"):
+       OUT / "fm1_isr.o", OUT / "fm1_cpu1.o", OUT / f"{HOST}.o", OUT / "sine_builtin.o", "-o", elf)
+    for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin"):
         (OUT / sect).unlink(missing_ok=True)
     *_, syms, dis, rt = tc_all(("common/bin/objcopy", "-O", "binary", "-j", ".text", elf, OUT / "text.bin"),
-                               ("common/bin/objcopy", "-O", "binary", "-j", ".hx", elf, OUT / "hx_text.bin"),
-                               ("common/bin/objcopy", "-O", "binary", "-j", ".hx_data", elf, OUT / "hx_data.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".data", elf, OUT / "data.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".ram_text", elf, OUT / "ramtext.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".c1_text", elf, OUT / "c1text.bin"),
@@ -241,42 +270,35 @@ def build_app():
             img += blob
     img += b"\xff" * (-len(img) % 4)
     (OUT / "host.bin").write_bytes(img)
-    # HX: its header's size and CRC (src/ble/hx.h; the CRC is dock.c's crc_upd, zlib's)
-    hx = bytearray((OUT / "hx_text.bin").read_bytes())
-    if (OUT / "hx_data.bin").exists():          # its .data's load image, where the linker put it
-        hx += b"\xff" * (symv("_hx_data_load") - HX_XIP - len(hx)) + (OUT / "hx_data.bin").read_bytes()
-    if symv("hx_head") != HX_XIP or symv("_hx_end") != HX_XIP + len(hx) or len(hx) > HX_SIZE:
-        raise SystemExit(f"HX: {len(hx)} B, header at {symv('hx_head'):#x}, end {symv('_hx_end'):#x}: not as hx.h")
-    struct.pack_into("<II", hx, 4, len(hx), zlib.crc32(bytes(hx[16:])))
-    (OUT / "hx.bin").write_bytes(hx)
-    return bytes(img), syms, dis, rt, bytes(hx)
+    # (BLE-MIDI is an add-on from 1.1, modules/ble: no HX in the image; its 40 KiB are the built-ins' and the room's)
+    return bytes(img), syms, dis, rt, b""
 
 
 def pack_slots(host, modules, hx):
     # (hx empty: tools/build.py --no-ble, HX's flash left erased: the host finds no BLE)
-    """the app image: the host, 0xFF up to the slot table, the table, each module in its own 4 KiB
-    aligned slot, relocated to run there (hbmod.move); HX (BLE-MIDI) at its place at the top"""
+    """the app image: the host, 0xFF up to the slot table, the table, HX (BLE-MIDI) right after it, then each module in
+    its own 4 KiB aligned slot, relocated to run there (hbmod.move). It ends with the last one: the flash after it is
+    add-on room (dock.c, room), which the update leaves alone"""
     import hbmod
-    boot_lo = 0x02000000 + 0x14000 - 0x4000      # hb_module.h HB_BOOT_LO: a boot firmware's first sector
-    if BOARD == "fm1" and APP_XIP + len(host) > boot_lo:
-        raise SystemExit(f"the host ({len(host)} B) runs into the boot slot at flash 0x14000")
     if APP_XIP + len(host) > SLOT_TABLE:
         raise SystemExit(f"the host ({len(host)} B) runs into the slot table at {SLOT_TABLE:#x}")
     img = bytearray(host + b"\xff" * (SLOT_TABLE - APP_XIP - len(host)))
     table = bytearray(b"\xff" * 0x1000)
+    if len(hx) > HX_SIZE:
+        raise SystemExit(f"HX {len(hx)} B > {HX_SIZE}")
+    first = HX_XIP + ((len(hx) + 0xFFF) & ~0xFFF)   # (no HX: the built-ins from HX's place)
     slots = bytearray()
     for i, path in enumerate(modules):
-        at = SLOT_FIRST + len(slots)
+        at = first + len(slots)
         blob = hbmod.move(Path(path).read_bytes(), at)
         h, _, _ = hbmod.parse(blob)
         struct.pack_into("<IIII", table, 16 * i, 0x544F4C53, at, len(blob), h["crc"])   # "SLOT"
         slots += blob + b"\xff" * (-len(blob) % 0x1000)
         print(f"  slot {i}  {at:#010x}  {h['name']:<10} {len(blob):7} B, runs at {h['base']:#010x}")
-    img += table + slots
-    if hx and APP_XIP + len(img) > HX_XIP:
-        raise SystemExit(f"the modules end at {APP_XIP + len(img):#x}, in HX at {HX_XIP:#x}")
-    if hx:
-        img += b"\xff" * (HX_XIP - APP_XIP - len(img)) + hx
+    if modules:                                 # (the last one's padding is room, not image)
+        slots = slots[:len(slots) - (-len(blob) % 0x1000)]
+    img += table + (hx + b"\xff" * (first - HX_XIP - len(hx)) + slots if modules else hx)
+    img += b"\xff" * (-len(img) % 16)
     if len(img) > APP_SLOT:
         raise SystemExit(f"host + modules: {len(img)} B > the app slot ({APP_SLOT} B)")
     return bytes(img)
@@ -370,27 +392,25 @@ def mmio_check():
     return errors
 
 
-BOOT_SLOT = False                   # --boot-slot: the boot slot is in (a developer's build)
 APP_NAME = None                     # --app-name: the crash and rescue screens' name (dock.c's own: FM1-DOCK)
 SOLO = False                        # --name: a solo app (a new install starts its module, not the sine; no BLE-MIDI:
                                     # its module and its data take HX's place)
 
 
 def main():
-    global PRODUCT, VERSION, BOOT_SLOT, APP, APP_NAME, SOLO, BOARD, BOARD_DEFS, SLOT_TABLE, SLOT_FIRST, APP_SLOT, HX_XIP
+    global PRODUCT, VERSION, APP, APP_NAME, SOLO, BOARD, BOARD_DEFS, APP_SLOT
     ap = argparse.ArgumentParser()
     ap.add_argument("--board", choices=("fm1", "smk37"), help="the board: fm1 (default: $BOARD, else fm1) or smk37")
     ap.add_argument("--model", choices=sorted(MODELS), help="smk37: the model's name, pro (default: $MODEL, else pro), "
                     "elite or mke")
     ap.add_argument("--release", metavar="X.Y", help="release build: version string X.Y (the identity stays fm1-dock's)")
     ap.add_argument("--sdk", type=Path, help="JieLi AC79 SDK checkout (default: $AC79_SDK)")
-    ap.add_argument("--modules", help=f"the modules to pack, in slot order (default: {','.join(PACKAGE)}; every "
+    ap.add_argument("--modules", help=f"the modules to pack, in slot order (default: {','.join(PACKAGE)}; none: only the built-in sine; every "
                     "other modules/<dir> is built as a .dock to deploy)")
+    ap.add_argument("--only", action="store_true", help="build only the modules listed (--modules), not every module "
+                    "as a file to deploy: a development build in a fraction of the time")
     ap.add_argument("--no-package", action="store_true", help="no .fwsc (and no SDK needed): the app and its XIP image")
-    ap.add_argument("--no-ble", action="store_true", help="no BLE-MIDI (HX) in the image: no BLUETOOTH line, its "
-                    "40 KiB free for modules")
-    ap.add_argument("--boot-slot", action="store_true", help="a developer's build: it takes a whole firmware into its boot "
-                    "slot (tools/hbboot.py), which takes over at power-on; a release has none")
+    ap.add_argument("--no-ble", action="store_true", help="(as every build from 1.1: BLE-MIDI is the add-on modules/ble)")
     ap.add_argument("--name", help="the outputs' name (build/NAME.bin, .fwsc, .syms): a solo app's")
     ap.add_argument("--app-name", help="the name on the crash and USB rescue screens")
     ap.add_argument("--identity", help="the package identity (FM-1_9NN) in place of fm1-dock's")
@@ -403,15 +423,11 @@ def main():
     fm1pkg_make.set_board(BOARD)
     APP_SLOT = fm1pkg_make.APP_SLOT
     if BOARD == "smk37":            # (hal/fm1_flash_map.h, src/dock.c HB_TABLE_AT: the slot table at flash 0x18000)
-        if a.boot_slot or a.name or a.pack or a.identity:
-            raise SystemExit("--board smk37: no boot slot, no solo app (--name, --pack, --identity) yet")
+        if a.name or a.pack or a.identity:
+            raise SystemExit("--board smk37: no solo app (--name, --pack, --identity) yet")
         BOARD_DEFS = ["-DBOARD_SMK37=1", *([f'-DSMK_MODEL="{MODELS[model]}"'] if model != "pro" else [])]
-        SLOT_TABLE = 0x02014000
-        SLOT_FIRST = SLOT_TABLE + 0x1000
         PRODUCT = MODELS[model] + PRODUCT[PRODUCT.index("_"):]
         APP = APP + "-smk37" + ("" if model == "pro" else "-" + model)
-        HX_XIP = 0x02061000         # (src/ble/hx.h HX_AT on the SMK-37: flash 0x65000, the top of its app slot)
-    BOOT_SLOT = a.boot_slot
     APP = a.name or APP
     APP_NAME = a.app_name
     SOLO = bool(a.name)
@@ -421,7 +437,7 @@ def main():
         PRODUCT = a.identity
     name = f"{APP}.fwsc"
     if a.release:                   # one digit each (X.Y; a .Z only in the text)
-        m = re.fullmatch(r"(\d)\.(\d)(\.\d)?(-[A-Za-z0-9]+)?", a.release)
+        m = re.fullmatch(r"(\d)\.(\d)(\.\d)?(-[A-Za-z0-9-]+)?", a.release)
         if not m:
             raise SystemExit(f"--release {a.release}: use X.Y, X.Y.Z or X.Y-suffix, one digit each")
         VERSION = m[1] + "." + m[2] + (m[3] or "")
@@ -433,8 +449,11 @@ def main():
                 print(f"warning: SDK {rel} differs from AC79NN_SDK_V1.2.1; the package will not match the reference")
     OUT.mkdir(parents=True, exist_ok=True)
     import hbmod
-    every = sorted(d for d in (SRC / "modules").iterdir() if d.is_dir() and d.name != "lib" and any(d.glob("*.c")))
-    dirs = [Path(d).resolve() if "/" in d else SRC / "modules" / d for d in (a.modules or ",".join(PACKAGE)).split(",")]
+    every = sorted(d for d in (SRC / "modules").iterdir() if d.is_dir() and d.name != "lib" and
+                   (any(d.glob("*.c")) or (d / "module.cfg").exists()))   # (modules/ble: its source is firmware/src/ble)
+    names = ",".join(PACKAGE) if a.modules is None else a.modules
+    dirs = [Path(d).resolve() if "/" in d else SRC / "modules" / d
+            for d in names.split(",") if d and d != "none"]    # --modules none: an empty dock, only the sine
     ota = build_loader()
     host, syms, dis, rt, hx = build_app()
     errors, notes = check(host, syms, dis, rt)
@@ -448,30 +467,24 @@ def main():
         print("  FAIL ", e)
     if errors:
         raise SystemExit("build: checks failed")
-    mods = [hbmod.build_module(d) for d in dirs]
-    for d in every if not a.name else []:       # the others as files to deploy (tools/dock.py deploy, the tests)
-        if d not in dirs:
-            hbmod.build_module(d)
-    if (a.pack or a.name) and hx and not a.no_ble:   # (a solo app: its module and its data take HX's place)
-        print("note     a solo app (--name / --pack): no BLE-MIDI in this image")
-    if a.no_ble or a.pack or a.name:
-        hx = b""
+    with ThreadPoolExecutor(4) as ex:           # four at a time: the toolchain is emulated on a Mac, and a module is seconds
+        mods = list(ex.map(hbmod.build_module, dirs))
+        if not a.name and not a.only:           # the others as files to deploy (tools/dock.py deploy, the tests)
+            list(ex.map(hbmod.build_module, [d for d in every if d not in dirs]))
     img = pack_slots(host, mods, hx)
     if a.pack:                                  # the module's data after the last module (its own end + a scan)
-        img += b"\xff" * (-len(img) % 4) + a.pack.read_bytes()
+        img += b"\xff" * (-(APP_XIP + len(img)) % 0x1000) + a.pack.read_bytes()
         img += b"\xff" * (-len(img) % 4)
         if len(img) > APP_SLOT:
             raise SystemExit(f"app {len(img)} B with {a.pack}: more than the app slot ({APP_SLOT})")
     (OUT / f"{APP}.bin").write_bytes(img)
     (OUT / f"{APP}_xip.bin").write_bytes(b"\0" * 0x120 + img)
     print(f"host     {OUT / 'host.bin'}  {len(host)} B of {SLOT_TABLE - APP_XIP}")
-    print(f"hx       {OUT / 'hx.bin'}  {len(hx)} B of {HX_SIZE} (BLE-MIDI, flash {HX_XIP - 0x02000000 + 0x4000:#x})"
-          if hx else "hx       none (--no-ble)")
     print(f"app      {OUT / (APP + '.bin')}  {len(img)} B of {APP_SLOT}, {len(mods)} modules")
     print(f"fm1-emu  {OUT / (APP + '_xip.bin')}  (fm1-live --bin)")
     if a.no_package:
         return 0
-    pkg = fm1pkg_make.ufw(fm1pkg_make.flash_image(img, fm1pkg_make.KEY), ota, PRODUCT)
+    pkg = fm1pkg_make.ufw(fm1pkg_make.flash_image(img, fm1pkg_make.KEY, pad=False), ota, PRODUCT)
     (OUT / name).write_bytes(pkg)
     print(f"loader   {LDR / 'ota.bin'}  {len(ota)} B")
     print(f"package  {OUT / name}  {len(pkg)} B, identity {PRODUCT}, board {BOARD}")

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The page's console: fm1-dock on an FM-1 over WebMIDI (dock.js), and the flash map.
-import { Dock, CMD, moduleInfo, probeArg, Syms, hex32, sleep } from "./dock.js";
+import { Dock, CMD, moduleInfo, probeArg, Syms, hex32, sleep, isAdded } from "./dock.js";
+import { pairPorts } from "./install/ports.js";
 
 const $ = (id) => document.getElementById(id);
 let access = null, hb = null, syms = null, busy = Promise.resolve(), probeBlob = null, follow = null, lastHello = null;
@@ -63,7 +64,8 @@ function ports() {
   if (!want) { sel.add(new Option("no MIDI outputs")); sel.disabled = true; return null; }
   sel.value = want.id;
   sel.disabled = false;
-  const inp = ins.find((i) => i.name === want.name) || ins.find((i) => /felucca|fm1-dock|dock|fm-?1/i.test(i.name));
+  const pair = pairPorts(access.inputs, access.outputs).find((p) => p.output === want);   // (Windows may name the two apart)
+  const inp = pair ? pair.input : ins.find((i) => /felucca|fm1-dock|dock|fm-?1/i.test(i.name));
   return inp ? { out: want, inp } : null;
 }
 
@@ -117,15 +119,15 @@ function showModules(mods, h) {
     tr.innerHTML = `<td>${m.index === h.cur ? "▸" : ""}${m.index}</td><td>${esc(m.name)}</td><td>${m.kind}</td>` +
       `<td>${m.at ? kib(m.size) : ""}</td><td class="${m.state === "ok" ? "" : "st-bad"}">${m.state}</td><td></td>`;
     const cell = tr.cells[5];
-    if (m.index !== h.cur) {
+    if (m.index !== h.cur && !m.kind.startsWith("pack")) {   // (a data pack is not played: a synth reads it)
       const b = document.createElement("button");
       b.className = "btn small";
-      b.textContent = "Play";
-      b.title = `SELECT: switch the FM-1 to ${m.name}`;
+      b.textContent = m.kind.startsWith("effect") ? "Use" : "Play";
+      b.title = m.kind.startsWith("effect") ? `SELECT: ${m.name} as the effect under the synth` : `SELECT: switch the FM-1 to ${m.name}`;
       b.onclick = () => act(() => hb.command(CMD.SELECT, m.name), `select ${m.name}`);
       cell.append(b);
     }
-    if (m.kind === "deployed") {
+    if (isAdded(m)) {
       const b = document.createElement("button");
       b.className = "btn small danger";
       b.textContent = "Delete";
@@ -178,8 +180,8 @@ async function deployFile() {
   let info;
   try { info = moduleInfo(f.blob); } catch (e) { msg.textContent = e.message; msg.className = "msg bad"; return; }
   if (info.probe) { msg.textContent = `${info.name} is a probe: run it under "Run a probe"`; msg.className = "msg bad"; return; }
-  if (info.boot) {                              // it would take over at every power-on, with its own USB
-    msg.textContent = `${info.name} is a boot firmware: it takes over the FM-1 at power-on with its own USB. Deploy it with tools/dock.py deploy --boot, only if it answers the installers.`;
+  if (info.boot) {                              // (the boot slot of 0.9 and before: gone)
+    msg.textContent = `${info.name} is a boot firmware: fm1-dock no longer takes those.`;
     msg.className = "msg bad";
     return;
   }
@@ -188,7 +190,11 @@ async function deployFile() {
   bar("c-deploy-bar", 0);
   try {
     const r = await serial(() => hb.deploy(f.blob, (x, t) => { bar("c-deploy-bar", x); msg.textContent = t; }));
-    msg.textContent = `${r.info.name}: in flash at ${hex32(r.at)}, running`;
+    if (r.restarting) {                         // (its USB goes away for a moment)
+      msg.textContent = `${r.info.name}: in flash; the FM-1 restarts to run it…`;
+      await sleep(4000);
+    }
+    msg.textContent = `${r.info.name}: in flash${r.at ? ` at ${hex32(r.at)}` : ""}, running`;
     msg.className = "msg ok";
     await refresh();
   } catch (e) { msg.textContent = e.message; msg.className = "msg bad"; }
@@ -284,15 +290,17 @@ for (const l of document.querySelectorAll(".file")) {
 // the flash map (flash offsets; firmware/src/dock.c)
 const FLASH = [
   [0x000000, 0x004000, "boot and the package header", "other"],
-  [0x004000, 0x034000, "fm1-dock (the host)", "upd"],
-  [0x034000, 0x035000, "slot table", "upd"],
-  [0x035000, 0x093000, "image modules", "upd"],
+  [0x004000, 0x018000, "fm1-dock (the host)", "upd"],
+  [0x018000, 0x019000, "slot table", "upd"],
+  [0x019000, 0x023000, "BLE-MIDI (HX)", "upd"],
+  [0x023000, 0x050000, "built-in synths (as many as the package has)", "upd"],
+  [0x050000, 0x093000, "add-ons, in the room the package leaves (from its end)", "keep"],
   [0x093000, 0x095000, "deployed table, two copies", "keep"],
   [0x095000, 0x096000, "settings", "keep"],
   [0x096000, 0x0e0000, "deployed modules", "keep"],
   [0x0e0000, 0x0ea000, "not fm1-dock's", "other"],
   [0x0ea000, 0x0fc000, "banks (9 × 8 KiB)", "keep"],
-  [0x0fc000, 0x100000, "a boot firmware's sector", "other"],
+  [0x0fc000, 0x100000, "not fm1-dock's", "other"],
 ];
 $("fmap").innerHTML = FLASH.map(([a, b, what, cls]) => {
   const h = Math.max(22, Math.round(Math.sqrt((b - a) / 1024) * 6));

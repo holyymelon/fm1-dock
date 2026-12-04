@@ -57,6 +57,9 @@ firmware update.
 
 ## Controls
 
+The [player's guide](https://joakimeriksson.github.io/fm1-dock/guide.html#smk37) shows every control on a picture of the
+SMK-37, OPTIONS, and how to start each synth.
+
 | SMK-37 | fm1-dock | |
 | --- | --- | --- |
 | Keys F3 .. G5 (the middle 27) | the FM-1's 27 keys | with their velocity (two contacts, the unit's factory curves) |
@@ -70,15 +73,20 @@ firmware update.
 | **ARP · FX · SEQ** | ARP · FX · SEQ | |
 | **SEQ PLAY · SEQ REC** | PLAY · REC | |
 | **OCTAVE- · OCTAVE+** | OCT- · OCT+ | at power-on: OCTAVE- the USB rescue, OCTAVE+ the safe start (the sine only) |
-| **16 pads** | | notes 36 .. 51 on channel 10 (the bottom row 36 .. 43, the top row 44 .. 51, left to right), with their velocity; a hit lights the pad |
-| **4 faders** | | CC 70 .. 73 on channel 1 |
+| **16 pads** | | notes 36 .. 51 on channel 10 (the bottom row 36 .. 43, the top row 44 .. 51, left to right), with their velocity; a hit lights the pad. **OPTIONS > PADS**: NOTES (this), OFF, or CHORDS in a major key (a knob picks it, C to B): the bottom row its seven triads and the first an octave up, the top row their seventh chords, on the keys' channel and in their octave |
+| **4 faders** | | CC 70 .. 73 on the keys' channel |
 | **Mod wheel** | | CC 1 |
 | **Pitch wheel** | | the pitch bend |
-| KNOB BANK, FADER BANK, < , > | | not used yet |
+| **KNOB BANK · FADER BANK · < · >** | | to a module that asks for them (`HB_F_XBTN`), with their LEDs: Scintilla's (below) |
 
 The outer keys, pads, faders and wheels go to the module running as MIDI, and out over USB-MIDI too: the keyboard
 is a controller for your computer as well. A module's own manual applies to the rest (CS-1's pages, FM-1 SID's
 editor, ...): where it says KNOB1..4, those are K5..K8 here.
+
+**Scintilla** uses the SMK's own buttons: **FADER BANK** picks what the four faders do: PLAY (cutoff, resonance,
+release, attack), FILTER ENV and AMP ENV (A, D, S, R), MIX (OSC 1, OSC 2, noise, envelope amount); its LED is lit off
+PLAY. **KNOB BANK** picks the layers the knobs and faders edit in a split or double sound (both, upper, lower; lit
+when one), or opens the LAYERS page of a single one. **<** and **>** step through all 26 pages.
 
 ## Added modules
 
@@ -88,7 +96,8 @@ SID (268 KiB) and AMB-1 (76 KiB) fit together; FoMni (139 KiB) fits in the first
 
 ## BLE-MIDI
 
-As on the FM-1: **BLUETOOTH**, the last line of OPTIONS past the module list (PATCH, K2 down, SCALE), switches it ON; the keyboard then
+As on the FM-1: **BLUETOOTH**, the last line of OPTIONS past the module list (PATCH, K2 down, SCALE), switches it ON
+(ABOUT, the line above it, shows the version, the model, the flash chip's id and the modules: K2 scrolls, PATCH goes back); the keyboard then
 shows up as `FM1-DOCK XXXX` among a computer's or a tablet's Bluetooth MIDI devices. It is the same code as the FM-1's
 (the chip and its radio are the same), with one difference: where the radio's stored calibration comes from.
 
@@ -117,7 +126,10 @@ What is known, and how (fm1-emu runs the stock firmwares of both on the same chi
 ## Not yet on the SMK-37
 
 - **MIDI in from a jack**: the SMK-37 has none (the FM-1's MIDI in pin is a key matrix row there). USB-MIDI works.
-- **The boot slot** (a developer's tool) and **solo apps** (FM-1 SID as its own firmware).
+  Its 3.5 mm jack is MIDI **out**: it sends what USB-MIDI and BLE-MIDI send (the keys, pads, faders, wheels and
+  the module's MIDI), with or without a computer, on the OPTIONS channel; a TRS cable into an FM-1's MIDI IN plays it.
+  The driver is Vector37's (M. Geisler): UART1 TX on PC7, 31250 baud.
+- **Solo apps** (FM-1 SID as its own firmware).
 - The first click of a knob after power-on may not count (the encoder decoder settles on it).
 
 ## Build

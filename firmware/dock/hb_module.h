@@ -31,6 +31,15 @@
                                                  * the picker (the module gets the HOME release first) */
 #define HB_F_DATA   4u                          /* the descriptor has data(): what the computer sends the module
                                                  * (tools/dock.py's MODULE frames) reaches it */
+#define HB_F_MIDI_RT 16u                        /* midi() gets clock, start, continue and stop (F8 FA FB FC, d1 = d2 = 0)
+                                                 * in the audio interrupt, just before render(): at most a block late,
+                                                 * whatever the main loop is doing (drawing). Without the flag they come
+                                                 * in the main loop, as before */
+#define HB_F_ASK    32u                         /* a panel module whose keys play pitches asks the host for each key's
+                                                 * note (hb_key_note, "Keys and notes" below): TRANSPOSE, PLAY's scale
+                                                 * lock reach its keys. Without it the host leaves them alone */
+#define HB_F_XBTN   8u                          /* the SMK-37's own buttons reach ui() too, as HB_BTN_KNOB_BANK ..
+                                                 * HB_BTN_RIGHT (never on an FM-1); their LEDs are HB_LED_XBTN(id) */
 
 /* ui() events: kind in the top byte, the id below; arg is the encoder's clicks */
 enum {
@@ -53,10 +62,18 @@ enum { HB_BTN_OCT_DOWN = 0, HB_BTN_OCT_UP = 1, HB_BTN_FX = 2, HB_BTN_SEL = 3, HB
 enum { HB_ENC_SELECT = 0, HB_ENC_ALGORITHM = 1, HB_ENC_KNOB1 = 2, HB_ENC_KNOB2 = 3, HB_ENC_KNOB3 = 4,
        HB_ENC_KNOB4 = 5, HB_ENC_PRESETS = 6 };
 #define HB_LED_KEY(k) (14u + (k))               /* note key k's LED (0 = F3 .. 26 = G5) */
+/* the SMK-37's buttons beyond the FM-1's (HB_F_XBTN), and their LEDs: not HB_LED_KEY's ids, which are the keys' */
+enum { HB_BTN_KNOB_BANK = 14, HB_BTN_FADER_BANK = 15, HB_BTN_LEFT = 16, HB_BTN_RIGHT = 17 };
+#define HB_LED_XBTN(id) (0x80u | (id))
 
 /* the descriptor: at the start of the module's image (modules/module.ld) */
 #ifndef HB_DESC
+#ifdef HB_PART                                  /* a part of a pack (modules/lib/pack.c): its descriptor by the name
+                                                 * HB_PART (-DHB_PART=pack_arp2600), the module's own is the pack's */
+#define HB_DESC const hb_module_t HB_PART __attribute__((used))
+#else
 #define HB_DESC const hb_module_t hb_module __attribute__((section(".hb_desc"), used))
+#endif
 #endif
 /* a call from flash into the module's .ram_text: through a pointer the compiler cannot fold */
 static inline void *hb_far(void *p) { void *volatile q = p; return q; }
@@ -108,7 +125,11 @@ typedef struct hb_host {
     int32_t (*text_w)(uint32_t big, const char *s);   /* the width text() / cv_text() give s */
     /* this module's own 8 KiB of flash (found by its name), for what does not fit its settings
      * record (user presets): up to HB_BANK_MAX bytes with a CRC, p in the module's RAM; a save
-     * erases the bank (the sound stalls ~100 ms) */
+     * erases the bank (the sound stalls ~100 ms) and is read back. A save that fails (not 0: no bank
+     * free, or the flash) is also said by the host, NOT SAVED over the screen for 2.5 s, once until the
+     * next button: a module need not say it, and should not say SAVED before it has the answer. A computer can read, write and
+     * erase a bank too (the page's Presets, tools/dock.py bank-get / bank-put): a module that plays when its bank is
+     * written or erased is stopped before (release()) and started after (init()), so it loads what is there */
     int (*bank_load)(void *p, uint32_t n);      /* 0: loaded (n as saved) */
     int (*bank_save)(const void *p, uint32_t n);
     /* the keys' force (Velo's sensing, by way of CS-1, in the host's key scan; a module checks size first): the
@@ -136,12 +157,54 @@ typedef struct hb_host {
      * the same rules as render(), and no host call but ticks() */
     int (*c1_run)(void (*fn)(uint32_t), uint32_t arg);
     int (*c1_wait)(void);
+    /* the board the host runs on (a module checks size first): HB_BOARD_FM1, HB_BOARD_SMK37 (its K5..K8 are
+     * the FM-1's KNOB1..4, for a module that names them) */
+    uint32_t board;
+    /* a panel module (HB_F_PANEL) with its own octave says the note its key 0 (F3) plays, n 0 none (the host's
+     * octave): an SMK-37's outer keys, the host's, go on from it (a module checks size first) */
+    void (*key_base)(uint32_t n);
+    /* a data pack in the dock (HB_F_PACK, "Data packs" below), found by its name: where its bytes are, read in
+     * place from flash as the module's own code is, and *size their length; 0: no such pack here. What it returns
+     * holds until release(): a pack added or deleted restarts the module playing (a module checks size first) */
+    const void *(*pack_find)(const char *name, uint32_t *size);
+    /* Keys and notes (1.1; a module checks size first: hb_key_note, hb_play_entry below). key_note: key k (0..26) of
+     * an HB_F_ASK module goes down (vel > 0) or up (0) and would play note: the note to play (TRANSPOSE, PLAY's scale
+     * lock), or HB_NO_NOTE (none: PLAY's arpeggio took the key, or past MIDI's notes). At key up it answers what it
+     * gave at key down, whatever changed since. play_entry: the module's own "a key plays this note" (vel 0: lets go),
+     * what its key down / up do once they have their note (its voices, its own MIDI out); the host's arpeggio and
+     * sequencer play it from the main loop, never from the audio interrupt. From init(), once */
+    uint32_t (*key_note)(uint32_t note, uint32_t k, uint32_t vel);
+    void (*play_entry)(void (*play)(uint32_t note, uint32_t vel));
+    /* a module of parts, each on its own MIDI channel (a pack, modules/lib/pack.c): the channel (0..15) the unit's keys play it on
+     * from now, and PLAY's arpeggio and steps from the next one they start (each keeps the channel it began on; 0 at
+     * the module's start). MIDI out follows it when MIDI CH is ALL (a module checks size first) */
+    void (*key_ch)(uint32_t ch);
     /* midi_send from render() too (a module checks size first): a sequencer's notes and clock out on the
      * block they fall in, over USB and Bluetooth MIDI as the render ends (midi_send itself: the main loop) */
     void (*midi_out)(uint32_t st, uint32_t d1, uint32_t d2);
 } hb_host_t;
+enum { HB_BOARD_FM1 = 0, HB_BOARD_SMK37 = 1 };
 /* the host has field f of hb_host_t (an older one ends before it) */
 #define HB_HOST_HAS(h, f) ((h)->size >= (uint32_t)(__builtin_offsetof(hb_host_t, f) + sizeof (h)->f))
+/* the note a panel module's key 0 plays now, told to the host (an older one has no use for it): from draw(), every
+ * pass, so an SMK-37's outer keys follow the module's own OCT buttons at once */
+static inline void hb_key0(const hb_host_t *h, int32_t note)
+{
+    if (HB_HOST_HAS(h, key_base) && note > 0 && note < 128)
+        h->key_base((uint32_t)note);
+}
+#define HB_NO_NOTE 0xFFu                        /* key_note: no note for this key */
+/* key k (0..26) goes down (vel > 0) or up (0) and would play note: the note it plays (an older host: note itself).
+ * In the one place a key becomes a note: note = hb_key_note(H, 53 + 12 * oct + k, k, vel); at key up too */
+static inline uint32_t hb_key_note(const hb_host_t *h, uint32_t note, uint32_t k, uint32_t vel)
+{
+    return HB_HOST_HAS(h, key_note) ? h->key_note(note, k, vel) : note;
+}
+static inline void hb_play_entry(const hb_host_t *h, void (*play)(uint32_t note, uint32_t vel))   /* from init() */
+{
+    if (HB_HOST_HAS(h, play_entry))
+        h->play_entry(play);
+}
 #define HB_BANK_MAX 8176u
 #define HB_BANK_IDX_MAX 255u
 
@@ -240,17 +303,90 @@ typedef struct hb_probe {
 } hb_probe_t;
 #define HB_PROBE const hb_probe_t hb_module __attribute__((section(".hb_desc"), used))
 
-/* The boot slot (tools/hbboot.py): a whole firmware, built from its source to run at flash
- * HB_BOOT_IMG, that fm1-dock starts at power-on in place of itself (HOME held: fm1-dock). It has
- * the FM-1 to itself: both cores, all the RAM, its own USB, its own flash areas above 0x97000.
- * Its file is an hb_file_t (flags HB_F_BOOT, no relocations, base = FM1 XIP of HB_BOOT_IMG,
- * desc = 0: the entry is the image's first byte, as the SPL's) and the image, its app.bin. The
- * host writes it encrypted with the chip key, as an update would, below the plain window. */
+/* Effects: a module of another kind (hb_file_t.flags HB_F_FX, tools/hbmod.py `kind = effect`, modules/fx.ld). The
+ * host runs one effect on what the module playing renders, before the EQ, under whatever synth plays: OPTIONS,
+ * EFFECT picks it among those in the dock and shows its values. An effect is added and removed as a synth is (the
+ * page, tools/dock.py deploy / delete) and takes room in the same flash; it is not in the list of synths.
+ *
+ * It runs in place from flash and has a RAM of its own, HB_FX_RAM, 24 KiB of the host's: a synth keeps all of
+ * HB_MOD_RAM. No .ram_text. Its descriptor is an hb_fx_t at the start of its image:
+ *   init()   in the main loop when the effect is picked: its .data copied, its .bss cleared; 0: ready
+ *   set()    in the main loop: value k of its params (within min..max); once each after init(), then as the
+ *            player turns them. Make it safe against run(), which may interrupt it (one word written last)
+ *   run()    in the audio interrupt, after the synth's render: n frames (up to 256) interleaved L R, each
+ *            +-32767, changed in place. Integers; no host call; its time counts as the synth's: when the blocks
+ *            run late with an effect on, the host drops the effect first (TOO SLOW) and the synth plays on
+ * The host keeps each effect's values (the EFFECT record) and draws its page from params: up to HB_FX_PARAMS,
+ * each a name, a range, where it starts, its step a detent, and a unit ("%", "ms", "" ...).
+ * Two more, both optional (0: the params' name, the number and its unit), for an effect whose lines depend on
+ * one another (modules/fxtrio: a MODE, and what the other three are called in it), asked in the main loop when
+ * the page is drawn:
+ *   label()  value k's name now (0: params[k].name)
+ *   show()   value k's v as text into out, up to 11 characters and a 0 ("FLANGER", "185 ms") */
+/* Data packs: read-only data a module uses but does not carry (Vector37's wavetables), added, kept and deleted as
+ * a module is (tools/hbmod.py --pack, `needs =` in a module.cfg): an hb_file_t flagged HB_F_PACK whose image is the
+ * data (code_size its length), with no relocations, no descriptor (desc 0) and nothing in RAM. Not in the list of
+ * synths: a module finds one by name (hb_host_t.pack_find) and reads it where it is. One added stands in for the
+ * image's of its name, as a module does. */
+#define HB_F_PACK       0x1000u                 /* hb_file_t.flags */
+
+#define HB_F_FX         0x800u                  /* hb_file_t.flags */
+#define HB_FX_ABI       1u
+#define HB_FX_RAM       0x01C1A000u             /* an effect's .data + .bss */
+#define HB_FX_RAM_SIZE  0x6000u
+#define HB_FX_PARAMS    4u
+typedef struct {
+    const char *name, *unit;
+    int16_t min, max, def, step;
+} hb_fx_param_t;
+typedef struct hb_fx {
+    uint32_t abi;                               /* HB_FX_ABI */
+    const char *name;
+    uint32_t n_params;                          /* 0..HB_FX_PARAMS */
+    const hb_fx_param_t *params;
+    int (*init)(void);
+    void (*set)(uint32_t k, int32_t v);
+    void (*run)(int32_t *lr, uint32_t n);
+    const char *(*label)(uint32_t k);
+    void (*show)(uint32_t k, int32_t v, char *out);
+} hb_fx_t;
+#define HB_FX const hb_fx_t hb_module __attribute__((section(".hb_desc"), used))
+
+/* BLUETOOTH: BLE-MIDI as an add-on (1.1; before it a fixed slot of every image): an hb_file_t flagged HB_F_BLE
+ * (tools/hbmod.py `kind = ble`, modules/ble.ld, modules/ble), at most one in the dock. Its descriptor is HX's
+ * (firmware/src/ble/hx.h hx_api_t) at the start of its image; it runs in place from flash beside whatever synth plays,
+ * its interrupts its own, with RAM of its own: .data + .bss at HB_BLE_RAM, .ram_text at HB_BLE_RT, both the host's
+ * (a synth keeps all of HB_MOD_RAM). The host sets them up at boot, before HX's init; added or removed, the unit
+ * restarts. */
+#define HB_F_BLE        0x2000u                 /* hb_file_t.flags */
+#define HB_BLE_RAM      0x01C18000u             /* its .data + .bss */
+#define HB_BLE_RAM_SIZE 0x2000u
+#define HB_BLE_RT       0x01C03F00u             /* its .ram_text: the last of the host's RAM for code (app.ld RAMTEXT),
+                                                 * inside the window code may run from (dock.c hb_pc_limits) */
+#define HB_BLE_RT_SIZE  0x100u
+
+/* BIG SCREEN: the screen shown on a computer or phone (Big Screen v2, konsumer/foma bigscreen, the viewers
+ * pfkellogg/fm1-mirror and its Android one), as an add-on: an hb_file_t flagged HB_F_MIRROR (tools/hbmod.py
+ * `kind = mirror`, modules/mirror.ld, modules/mirror), at most one in the dock. Its descriptor is hb_mirror_t
+ * (firmware/dock/hb_mirror.h) at the start of its image; it runs in place from flash, in the main loop only, with RAM
+ * of its own at HB_MI_RAM; no RAM for code. The host hands it every rectangle drawn (lcd.c), while a viewer looks;
+ * added or removed, the unit restarts. */
+#define HB_F_MIRROR     0x4000u                 /* hb_file_t.flags */
+#define HB_MI_RAM       0x01C17800u             /* its .data + .bss: the last 2 KiB of the host's RAM (app.ld) */
+#define HB_MI_RAM_SIZE  0x800u
+
+/* Input stages: an add-on in the input path (docs/INPUT-PLAN.md 10), PLAY's arpeggiator, sequencer and scale lock: an
+ * hb_file_t flagged HB_F_STAGE (tools/hbmod.py `kind = stage`, modules/stage.ld), at most one in the dock. Its
+ * descriptor is hb_stage_t (firmware/dock/hb_stage.h) at the start of its image; it runs in place from flash, in the
+ * main loop only, with RAM of its own at HB_ST_RAM; no RAM for code. OPTIONS shows its line (its name) and draws its
+ * page from its params; added or removed, the unit restarts. */
+#define HB_F_STAGE      0x8000u                 /* hb_file_t.flags */
+#define HB_ST_RAM       0x01C17400u             /* its .data + .bss: 1 KiB below BIG SCREEN's (app.ld) */
+#define HB_ST_RAM_SIZE  0x400u
+
+/* (0.9 and before: the boot slot, a whole firmware fm1-dock started at power-on, flagged HB_F_BOOT; removed. A file
+ * with these flags is refused, and a table entry for one is forgotten) */
 #define HB_F_BOOT       0x200u                  /* hb_file_t.flags */
-#define HB_F_BOOT_NODATA 0x400u                 /* with HB_F_BOOT: it keeps nothing in flash outside its slot
-                                                 * (FM-1 SID), so deployed modules may stay beside it */
-#define HB_BOOT_LO      0x14000u                /* flash: the first sector (the header at its end) */
-#define HB_BOOT_IMG     0x15000u                /* the image */
-#define HB_BOOT_HI      0x93000u                /* the end (the plain window: Felucca's data from 0x97000) */
+#define HB_F_BOOT_NODATA 0x400u
 
 #endif

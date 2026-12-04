@@ -9,10 +9,16 @@ the Nth erase / program).
   - a power cut at every erase / program of a first deploy and of a replacing one: the host always
     boots and plays, the table lists only modules that check out, and the module is the old or the new;
   - a module that renders slower than real time is stopped, and the sine plays;
-  - a module's bank (CS-1's user presets) is there after a reboot.
+  - a module's bank (CS-1's user presets) is there after a reboot; with no bank free its save is refused and logged.
+  - the image's room (a package that leaves room below 0x93000; --fwsc build/... of the Empty dock has the most): with
+    the plain area full, a module goes into the room, from its top, encrypted; it runs and is there after a reboot,
+    and a power cut at every erase / program of a first deploy and of a replacing one there leaves a host that boots
+    and plays, with the old module or the new.
+  tests/deploy_test.py [--fwsc PACKAGE] [--cuts all|N]
 The test module (tests/modules/slow) is built here with tools/hbmod.py (JIELI_TOOLCHAIN)."""
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -27,10 +33,13 @@ sys.path.insert(0, str(SRC / "tools"))
 import dock  # noqa: E402
 import hbdeploy  # noqa: E402
 import hbmod  # noqa: E402
+sys.path.insert(0, str(SRC / "tests"))
+import flashlib  # noqa: E402
 
 FWSC = SRC / "build" / "fm1-dock.fwsc"
 SINE = SRC / "build" / "modules" / "sine.dock"
 DT = (0x93000, 0x94000)
+SETTINGS = 0x95000                              # dock.c SETTINGS_AT
 NOTE = 21                                       # C4's key (14 + 7)
 failures = []
 
@@ -79,27 +88,9 @@ def peak(out):
 
 
 def table(flash):
-    """the deployed modules as the flash holds them: [(name, version, flash offset)] of the table in
-    force (the valid copy with the higher sequence number), each checked against its CRC"""
-    best = None
-    for at in DT:
-        magic, seq, n, crc = struct.unpack_from("<4I", flash, at)
-        if magic != 0x54444248 or n > 32:
-            continue
-        ent = flash[at + 16:at + 16 + 16 * n]
-        if zlib.crc32(struct.pack("<II", seq, n) + ent) != crc:
-            continue
-        if best is None or (seq - best[0]) & 0xFFFFFFFF < 0x80000000:
-            best = (seq, ent)
-    out = []
-    for i in range(len(best[1]) // 16 if best else 0):
-        magic, xip, size, crc = struct.unpack_from("<4I", best[1], 16 * i)
-        off = xip - 0x02000000 + 0x4000
-        h, relocs, image = hbmod.parse(flash[off:off + size])
-        head = flash[off:off + 76]
-        ok = hbmod.crc_of(head, relocs, image) == h["crc"] == crc
-        out.append((h["name"], h["version"], off, ok))
-    return out
+    """the deployed modules as the flash holds them: [(name, version, flash offset, checks out)] (flashlib.table: the
+    room's decrypted, as fm1-dock reads it)"""
+    return flashlib.table(flash)
 
 
 def boots_and_plays(flash):
@@ -114,9 +105,12 @@ def deploy_keys(blob, at=600):
 
 
 def main():
+    global FWSC
     ap = argparse.ArgumentParser()
     ap.add_argument("--cuts", default="all", help="all, or every Nth power-cut point")
+    ap.add_argument("--fwsc", type=Path, default=FWSC, help="the package (default build/fm1-dock.fwsc)")
     a = ap.parse_args()
+    FWSC = a.fwsc.resolve()
     step = 1 if a.cuts == "all" else int(a.cuts)
     wd = Path(tempfile.mkdtemp(prefix="hb-deploy-"))
     try:
@@ -186,6 +180,33 @@ def main():
         cuts("cut_first", None, v1, ([], [("TESTSINE", 1)]))
         cuts("cut_replace", f1, v2, ([("TESTSINE", 1)], [("TESTSINE", 2)]))
 
+        # the image's room: the plain area taken (one entry as large as it), a module goes into the room
+        fr = wd / "room0.bin"
+        out, log = live("shot", 1200, [], fr)
+        end = [int(ln.split()[-1], 16) for ln in log.splitlines() if "room: the image ends at" in ln]
+        if not end:
+            check("room", False, "no room in this package's image (the log has no 'room: the image ends at')")
+        else:
+            flash = bytearray(fr.read_bytes())
+            flashlib.write_table(flash, [flashlib.put(flash, variant("AREA1", 1), 0x96000, 0xE0000 - 0x96000)])
+            fr.write_bytes(flash)
+            f6 = wd / "room1.bin"
+            shutil.copy(fr, f6)
+            keys, done = deploy_keys(v1)
+            out, log = live("shot", int(done) + 900, keys + [f"{int(done) + 300}:{NOTE}"], f6)
+            t = table(f6.read_bytes())
+            at = [o for n, _, o, ok in t if n == "TESTSINE" and ok]
+            check("room_deploy", "deploy: done" in log and peak(out) > 1000 and at == [0x92000] and
+                  [(n, ok) for n, _, _, ok in t] == [("AREA1", True), ("TESTSINE", True)] and
+                  bytes(f6.read_bytes()[0x92000:0x92004]) != bytes(flashlib.read(f6.read_bytes(), 0x92000, 4)),
+                  f"the image ends at {end[0]:#x}; with the plain area full, a module goes into the room at "
+                  f"{at[0] if at else 0:#x} (its top), stored encrypted, then playing")
+            ok, log = boots_and_plays(f6)
+            check("room_reboot", ok and "TESTSINE" in log and "slot ok 0002" in log, "after a reboot it is in the list, "
+                  "read through the SFC")
+            cuts("room_cut_first", fr, v1, ([("AREA1", 1)], [("AREA1", 1), ("TESTSINE", 1)]))
+            cuts("room_cut_replace", f6, v2, ([("AREA1", 1), ("TESTSINE", 1)], [("AREA1", 1), ("TESTSINE", 2)]))
+
         # too slow: stopped, the sine plays
         r = subprocess.run([sys.executable, str(SRC / "tools" / "hbmod.py"), str(SRC / "tests" / "modules" / "slow")],
                            capture_output=True, text=True, cwd=SRC)
@@ -200,15 +221,46 @@ def main():
               and peak(out) > 1000, f"a module 1.5 blocks slow is stopped {stop[0] - t if stop else '-'} ms after it got slow; "
               "the sine plays the next key")
 
+        # written where code ran since power-on (dock.c ran_map): the unit restarts to run it. Three times in a row,
+        # each well within the boot guard's 30 s: a start every time, never the USB rescue
+        f8 = wd / "f8.bin"
+        keys, t = [], 1000
+        for v in (1, 2, 3, 4):
+            e, tc = hbdeploy.din_script(variant("RANHERE", v), t)
+            t = int(tc) + 4500                  # (the write, the restart, the start)
+            keys += e + ([f"{t}:m{hbdeploy.frame(hbdeploy.DELETE, 9, hbdeploy.name24('RANHERE')).hex()}"] if v < 4 else [])
+            t += 1500
+        out, log = live("shot", t + 600, keys + [f"{t}:{NOTE}"], f8)
+        got = [x[:2] for x in table(f8.read_bytes())]   # (the log keeps 2 KiB: the last starts only)
+        check("ran_restart", got == [("RANHERE", 4)] and "code ran from that flash: restarting" in log
+              and re.search(r"started 0*[1-9a-f][0-9a-f]*\n\s*\d+ RANHERE", log.split(" boot, reset")[-1]) and peak(out) > 1000,
+              f"a module written where code ran, three times within 30 s: a restart each, and the fourth build is in flash {got} "
+              "and plays (the boot guard's USB rescue would have taken no third)")
+
+        # an effect deleted and deployed again to the flash it ran from: a restart too; the module before it plays after
+        fxd = SRC / "build" / "modules" / "fxdelay.dock"
+        if fxd.exists():
+            f9 = wd / "f9.bin"
+            e1, t1 = hbdeploy.din_script(variant("UNDERFX", 1), 1000)
+            e2, t2 = hbdeploy.din_script(fxd.read_bytes(), int(t1) + 4500)
+            t = int(t2) + 4500
+            e3, t3 = hbdeploy.din_script(fxd.read_bytes(), t + 1500)
+            out, log = live("shot", int(t3) + 6500, e1 + e2 + [f"{t}:m{hbdeploy.frame(hbdeploy.DELETE, 9, hbdeploy.name24('DELAY')).hex()}"] + e3 +
+                            [f"{int(t3) + 5500}:{NOTE}"], f9)
+            last = log.split(" boot, reset")[-1]
+            check("ran_effect", "code ran from that flash: restarting" in log and "effect on" in last
+                  and re.search(r"started 0*[1-9a-f][0-9a-f]*\n\s*\d+ UNDERFX", last) and peak(out) > 1000,
+                  "an effect deployed where its code ran: a restart, then it is on and the module before it plays")
+
         # a module's bank: CS-1's user presets, there after a reboot
         img = (SRC / "build" / "fm1-dock.bin").read_bytes()
         names = []
         for i in range(32):
-            magic, at, size, crc = struct.unpack_from("<IIII", img, 0x30000 - 0x120 + 16 * i)
+            magic, at, size, crc = struct.unpack_from("<IIII", img, 0x14000 - 0x120 + 16 * i)
             if magic != 0x544F4C53:
                 break
             names.append(hbmod.parse(img[at - 0x02000120:at - 0x02000120 + size])[0]["name"])
-        if "CS-1" in names:
+        if "CS-1" in names and FWSC == (SRC / "build" / "fm1-dock.fwsc").resolve():   # (the build's own package)
             idx = 1 + names.index("CS-1")
             pick = f"700:8,750:8^,900:e6:{idx},1100:8,1150:8^"
             f4 = wd / "f4.bin"
@@ -216,6 +268,49 @@ def main():
             saved = "bank saved" in log
             out, log = live("shot", 1800, [pick], f4)
             check("bank", saved and "bank loaded" in log, "CS-1 saves a user preset (SAVE, SAVE); after a reboot its bank loads")
+
+            # every bank another module's here (CS-1's own further ones): the save is refused, the host says so
+            f6 = wd / "f6.bin"
+            live("shot", 600, [], f6)
+            fl = bytearray(f6.read_bytes())
+            key = zlib.crc32(b"CS-1")
+            for i in range(9):
+                at = 0xEA000 + 0x2000 * i
+                fl[at:at + 0x2000] = b"\xff" * 0x2000
+                fl[at:at + 48] = struct.pack("<4I", 0x324B4248, key ^ (0x5B000000 | (i + 1)), 32, zlib.crc32(bytes(32))) + bytes(32)
+            f6.write_bytes(fl)
+            out, log = live("shot", 2600, [pick, "1800:9", "1850:9^", "2100:9", "2150:9^"], f6)
+            kept = bytes(f6.read_bytes()[0xEA000:0xFC000]) == bytes(fl[0xEA000:0xFC000])
+            check("bank_full", "bank not saved: no bank free" in log and "bank saved" not in log and kept,
+                  "with no bank free CS-1's save is refused and logged (the screen: NOT SAVED), the banks as they were")
+
+            # the settings as 0.9 kept them (eight records, 2016 bytes), each with a record: read as they are, CS-1 starts; saved
+            # again (OCT+ on the list) the sector is still one 0.9 reads (its length, its CRC), with the same eight and the
+            # BLE's among them; a wrong CRC: the sine
+            f7 = wd / "f7.bin"
+            live("shot", 600, [], f7)
+            fl = bytearray(f7.read_bytes())
+            keys8 = [zlib.crc32(f"MODULE{r}".encode()) for r in range(7)] + [0x454C4248]
+            recs = b"".join(struct.pack("<II", k8, 24) + bytes([r + 1]) * 24 + bytes(216) for r, k8 in enumerate(keys8))
+            body = struct.pack("<IiIII", zlib.crc32(b"CS-1"), 0, 0, 0, 0) + recs
+            old = struct.pack("<III", 0x53425248, 12 + len(body), zlib.crc32(body)) + body
+            fl[SETTINGS:SETTINGS + 0x1000] = old + b"\xff" * (0x1000 - len(old))
+            f7.write_bytes(fl)
+            out, log = live("shot", 900, [], f7)
+            live("shot", 6500, ["900:8,2500:8^", "2800:1", "2850:1^", "3200:8", "3250:8^"], f7)   # (HOME held: the list; OCT+)
+            got = f7.read_bytes()[SETTINGS:SETTINGS + 0x1000]
+            mg, ln, crc = struct.unpack_from("<III", got)
+            kept = {struct.unpack_from("<I", got, 32 + 248 * r)[0]: got[32 + 248 * r + 8:][:24] for r in range(8)}
+            want8 = {k8: bytes([r + 1]) * 24 for r, k8 in enumerate(keys8)}
+            saved = got[:len(old)] != old
+            same = sum(kept.get(k8) == v8 for k8, v8 in want8.items())
+            fl[SETTINGS + 8] ^= 1                # (its CRC wrong)
+            f7.write_bytes(fl)
+            out, log2 = live("shot", 900, [], f7)
+            check("settings_old", f"started {idx:08x}" in log and saved and (mg, ln) == (0x53425248, 2016) and crc == zlib.crc32(got[12:2016])
+                  and same == 8 and kept.get(0x454C4248) == want8[0x454C4248] and "started 00000000" in log2 and f"started {idx:08x}" not in log2,
+                  f"0.9's settings are read (CS-1 starts); saved again: a sector 0.9 reads ({ln} B), {same} of its 8 records in it as they were, "
+                  "the radio's too; with a wrong CRC: the sine")
     finally:
         shutil.rmtree(wd, ignore_errors=True)
     print("all passed" if not failures else f"FAILED: {', '.join(failures)}")

@@ -100,6 +100,7 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
                              ((uint32_t)(off) + (uint32_t)(n) <= APP_FL_KEEP_LO || (uint32_t)(off) >= APP_FL_KEEP_HI))
 #include "fm1_flash.h"
 static uint8_t flash_ok;
+static uint32_t flash_id;                       /* the SPI flash's JEDEC id (0x9F), read once at boot: fm1-dock's ABOUT */
 static int st_read(uint32_t off, void *dst, uint32_t n)
 {
     uint8_t *d = dst;
@@ -155,6 +156,12 @@ static void ota_show(uint32_t step, int32_t code)
         draw_text_box(0, 124, 240, &FONT_S, STEP[step < 6u ? step : 0], C_WHITE, 1);
     else
         draw_text_box(0, 124, 240, &FONT_S, code == 1 ? "DRY RUN OK" : "FAILED", C_WHITE, 1);
+#ifdef OTA_EADDONS
+    if (step == 9u && code == OTA_EADDONS) {   /* (ota.c ota_keep_check: nothing was written) */
+        draw_text_box(0, 156, 240, &FONT_S, "ADD-ONS WHERE IT GOES:", C_WHITE, 1);
+        draw_text_box(0, 180, 240, &FONT_S, "REMOVE THEM FIRST", C_WHITE, 1);
+    }
+#endif
 }
 static void ota_commit(const uint8_t *parm)
 {
@@ -332,10 +339,18 @@ static void platform_poll(void)
     ota_service();
     if (usb.ota_req) {
         usb.ota_req = 0;
+#ifdef LCD_MIRROR
+        lcd_mi = 0;                             /* (BIG SCREEN: nothing of it between the updater's frames) */
+#endif
+        lcd_yield = 0;
         if (flash_ok)
             ota_session();                      /* returns only if nothing was committed */
     }
     if (usb.uboot_req) {
+#ifdef LCD_MIRROR
+        lcd_mi = 0;
+#endif
+        lcd_yield = 0;
         fm1_audio_stop();
         lcd_fill(0, 0, 240, 240, C_BLACK);
         draw_text_box(0, 110, 240, &FONT_S, "UBOOT (USB)", C_WHITE, 1);
@@ -372,6 +387,10 @@ static void fm1_fault(const fm1_crash_t *c)
     uint32_t i, t0, v[3] = {c->vec, c->pc, c->rets};
     fm1_cpu1_hold();                            /* the second core first: it may be in the module that crashed */
     fm1_audio_stop();
+#ifdef LCD_MIRROR
+    lcd_mi = 0;                                 /* (BIG SCREEN: not from here; it may be what crashed) */
+#endif
+    lcd_yield = 0;                              /* (nor PLAY's tick) */
 #ifdef APP_FAULT_HOOK
     APP_FAULT_HOOK(c);
 #endif
@@ -422,7 +441,7 @@ void fm1_cstart(void)
     fm1_boot.p3_rst = (uint8_t)p3;
     if (boot_mode == BOOT_RECOVERY || recovery_key())
         recovery_main();                        /* OCT- at power-on: the USB rescue */
-    flash_ok = FL_JEDEC_OK(FL_FAR(fl_jedec_ram)());
+    flash_ok = FL_JEDEC_OK(flash_id = FL_FAR(fl_jedec_ram)());
     ota_boot_cleanup();
     lcd_init();
     lcd_fill(0, 0, 240, 240, C_BLACK);

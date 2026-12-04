@@ -4,17 +4,24 @@
 //   frame    F0 7D 48 42 cmd seq pack7(payload + CRC-32 of the payload, little endian) F7
 //   replies  cmd | 0x40 (0x7F: refused), the same seq; the payload starts with a status byte
 
-export const CMD = { HELLO: 0x01, LIST: 0x02, BEGIN: 0x10, DATA: 0x11, COMMIT: 0x12, ABORT: 0x13, DELETE: 0x14,
-  LOG: 0x20, SAFE: 0x21, SELECT: 0x22, MODULE: 0x23, RUN: 0x30, RESULT: 0x31 };
+export const CMD = { HELLO: 0x01, LIST: 0x02, INFO: 0x03, BEGIN: 0x10, DATA: 0x11, COMMIT: 0x12, ABORT: 0x13, DELETE: 0x14,
+  LOG: 0x20, SAFE: 0x21, SELECT: 0x22, MODULE: 0x23, BANKS: 0x24, BANK_READ: 0x25, BANK_WRITE: 0x26, BANK_ERASE: 0x27,
+  RUN: 0x30, RESULT: 0x31 };
 export const STATUS = ["done", "bad CRC", "bad header", "too big", "no space", "flash error", "verify failed",
   "data missing", "not started", "not found", "bad message", "refused"];
 export const STATE = ["ok", "bad CRC", "bad header", "too big", "crashed", "init failed", "too slow"];
-export const KIND = ["built in", "image", "deployed", "boot"];
+export const KIND = ["built in", "image", "deployed", "boot", "effect", "effect (image)", "pack", "pack (image)",
+  "bluetooth", "bluetooth (image)", "big screen", "big screen (image)", "play", "play (image)"];
+// (4, 5: effects, their places 0x80 up; 6, 7: data packs, theirs 0xC0 up; 8, 9: BLUETOOTH, 0xE0, from 1.1;
+// 10, 11: BIG SCREEN, 0xE1; 12, 13: an input stage, PLAY, 0xE2)
+// a module the player added (a synth, an effect or a data pack: hb_module.h "Effects", "Data packs"): it can be
+// removed, and takes the add-ons' room
+export const isAdded = (m) => m.kind === "deployed" || m.kind === "effect" || m.kind === "pack" || m.kind === "bluetooth" || m.kind === "big screen" || m.kind === "play";
 export const PROBE_STATE = ["none", "running", "done", "crashed", "hung"];
 const MAN = [0x7d, 0x48, 0x42];
 const CHUNK = 256;
 const HRBR_MAGIC = 0x52425248;
-const F_PROBE = 0x100, F_BOOT = 0x200;
+const F_PROBE = 0x100, F_BOOT = 0x200, F_FX = 0x800;
 const TICKS_PER_US = 24;
 
 const CRC_TAB = (() => {
@@ -92,7 +99,7 @@ export function moduleInfo(blob) {              // a .dock's header (hb_file_t),
   const flags = rd32(blob, 8);
   return { abi: rd32(blob, 4), flags, name: cstr(blob, 12, 36), version: rd32(blob, 36),
     code: rd32(blob, 40), data: rd32(blob, 44), bss: rd32(blob, 48), rt: rd32(blob, 52),
-    probe: !!(flags & F_PROBE), boot: !!(flags & F_BOOT) };
+    probe: !!(flags & F_PROBE), boot: !!(flags & F_BOOT), fx: !!(flags & F_FX) };
 }
 
 export const status = (d) => { const s = d.length ? d[0] : 10; return STATUS[s] || `status ${s}`; };
@@ -186,8 +193,28 @@ export class Dock {
   async hello() {
     const d = await this.ask(CMD.HELLO);
     const w = (i) => rd32(d, 8 + 4 * i);
-    return { proto: d[1], abi: d[2], n: d[3], cur: d[4], receiving: d[5], largest: w(0), free: w(1),
-      maxFile: w(2), crashPc: w(3), crashModule: w(4), worst: w(5), overruns: w(6), logW: w(7), block: w(8) };
+    // room: every add-on area's bytes, imageEnd: where the image's room starts (dock.c room); null from an fm1-dock before it
+    // fx: the effects' ABI this fm1-dock takes (0: one before effects)
+    return { proto: d[1], abi: d[2], n: d[3], cur: d[4], receiving: d[5], fx: d[6], largest: w(0), free: w(1),
+      maxFile: w(2), crashPc: w(3), crashModule: w(4), worst: w(5), overruns: w(6), logW: w(7), block: w(8),
+      room: d.length >= 68 ? rd32(d, 60) : null, imageEnd: d.length >= 68 ? rd32(d, 64) : null };
+  }
+
+  // INFO (fm1-dock after 0.8; dock.c info_fill): the build, the board, the chips, the room. null from an older one:
+  // it answers "bad message", or nothing in time; asked once, so an older device connects as before
+  async info() {
+    let d;
+    try { d = await this.ask(CMD.INFO, new Uint8Array(0), { timeout: 400, tries: 1 }); } catch (_) { return null; }
+    if (d.length < 88 || d[0] !== 0 || d[1] < 1) return null;
+    const hex = (v, n) => v.toString(16).toUpperCase().padStart(n, "0"), fl = rd32(d, 12), log2 = fl & 255;
+    return { format: d[1], board: d[2] ? "smk37" : "fm1", cpu1: d[3], cores: d[3] === 3 || d[3] === 5 ? 2 : 1, reset: d[4],
+      bleAddr: d[5] & 1 ? [...d.slice(6, 12)].reverse().map((x) => hex(x, 2)).join(":") : null,
+      // (1.1) BLUETOOTH saved ON, and whether its add-on is there (null: an fm1-dock before 1.1, BLE in its image)
+      bleOn: !!(d[5] & 2), bleAdded: d[5] & 6 ? !!(d[5] & 4) : null,
+      flashId: hex(fl, 6), flashSize: log2 >= 16 && log2 <= 26 ? 2 ** log2 : null, free: rd32(d, 16), largest: rd32(d, 20),
+      modRam: rd32(d, 24), modRamUsed: rd32(d, 28), mhz: rd32(d, 32), soc: cstr(d, 36, 44), version: cstr(d, 44, 60),
+      build: cstr(d, 60, 72), model: cstr(d, 72, 88), room: d.length >= 96 ? rd32(d, 88) : null,
+      imageEnd: d.length >= 96 ? rd32(d, 92) : null };
   }
 
   async modules() {
@@ -204,9 +231,9 @@ export class Dock {
     return out;
   }
 
-  async log() {
+  async log(since = 0) {                        // its last 2 KiB, or from the byte count since on
     const h = await this.hello();
-    let from = Math.max(0, h.logW - 2048);
+    let from = Math.max(since, h.logW - 2048, 0);
     const bytes = [];
     while (from < h.logW) {
       const d = await this.ask(CMD.LOG, Uint8Array.from(u32(from)));
@@ -239,9 +266,67 @@ export class Dock {
     }
     if (run) return run();
     progress(1, "writing the flash…");
-    d = await this.ask(CMD.COMMIT, new Uint8Array(0), { timeout: 30000, tries: 1 });
+    const logAt = (await this.hello()).logW;
+    try {
+      d = await this.ask(CMD.COMMIT, new Uint8Array(0), { timeout: this.commitWait || 30000, tries: 1 });
+    } catch (e) {                               // (its answer was lost: the unit's log says what came of it)
+      if (!(await this.log(logAt)).text.includes("deploy: done")) throw e;
+      return { at: 0, info, restarting: false };
+    }
     if (d[0]) throw new Error(`${info.name}: ${status(d)} (at COMMIT)`);
-    return { at: rd32(d, 4), info };
+    // restarting: it was written where code ran since power-on, and the unit restarts to run it (dock.c ran_map):
+    // the caller waits before it asks the device anything
+    return { at: rd32(d, 4), info, restarting: d[2] === 1 };
+  }
+
+  // ---- the modules' banks (their user presets; dock.c "the banks from the computer", tools/hbdeploy.py)
+
+  // the banks in use: { banks: [{ slot, name (null: of no module on the unit), idx, key, size, crc }], slots, free },
+  // or null from an fm1-dock without the commands (0.9 and before: it answers "bad message", or nothing in time)
+  async banks() {
+    const seq = this.send(CMD.BANKS);
+    const banks = [];
+    let end = null;
+    await this.collect(seq, 600, (r) => {
+      if (r.cmd !== CMD.BANKS) return r.cmd === 0x3f;
+      const d = r.d;
+      if (d[0] !== 0 || d.length < 4) return true;
+      if (d[1] === 0xff) { end = { slots: d[2], free: d[3] }; return true; }
+      banks.push({ slot: d[1], name: d[2] === 0xff ? null : cstr(d, 20, 44), idx: rd32(d, 16), key: rd32(d, 4),
+        size: rd32(d, 8), crc: rd32(d, 12) });
+      return false;
+    });
+    return end ? { banks, ...end } : null;
+  }
+
+  // bank b's bytes (an entry of banks()), checked against its CRC
+  async bankRead(b) {
+    const out = new Uint8Array(b.size);
+    for (let at = 0; at < b.size;) {
+      const d = await this.ask(CMD.BANK_READ, cat([b.slot, 0, 0, 0], u32(at)));
+      if (d[0] !== 0 || d.length <= 8 || rd32(d, 4) !== at) throw new Error(`bank ${b.slot}: ${status(d)}`);
+      out.set(d.subarray(8, 8 + Math.min(d.length - 8, b.size - at)), at);
+      at += d.length - 8;
+    }
+    if (crc32(out) !== b.crc) throw new Error("the presets changed while they were read (the synth saved?): try again");
+    return out;
+  }
+
+  // one bank onto the unit, in place of that bank of the module `name`; the module is started again if it plays.
+  // -> "done", or the status fm1-dock gave ("not found": the module is not on the unit, "no space": no bank free)
+  async bankWrite(name, idx, data) {
+    let d = await this.ask(CMD.BANK_WRITE, cat([0x42, 0, idx & 0xff, idx >> 8], u32(data.length), u32(crc32(data)), name24(name)));
+    if (d[0]) return status(d);
+    for (let at = 0; at < data.length; at += CHUNK) {
+      d = await this.ask(CMD.BANK_WRITE, cat([0x44, 0, 0, 0], u32(at), data.subarray(at, at + CHUNK)));
+      if (d[0]) return status(d);
+    }
+    d = await this.ask(CMD.BANK_WRITE, Uint8Array.of(0x45), { timeout: 5000, tries: 1 });
+    return status(d);
+  }
+
+  async bankErase(b) {
+    return status(await this.ask(CMD.BANK_ERASE, cat([b.slot, 0, 0, 0], u32(b.key)), { timeout: 3000, tries: 1 }));
   }
 
   async result() {
@@ -278,6 +363,36 @@ export class Dock {
       return null;                              // crashed or hung: the FM-1 resets; ask RESULT once it is back
     });
   }
+}
+
+// ---- a .hbk: banks in a file (a backup of a unit, or one synth's presets), as tools/hbdeploy.py hbk_pack has it:
+// "HBKF", u16 format 1, u16 count, 8 bytes 0; then per bank the module's name[24], u16 idx, u16 0, u32 the module's
+// version (0: not known), u32 length, u32 CRC-32, the bytes
+export const BANK_MAX = 8176;
+
+export function hbkPack(entries) {              // [{ name, idx, version, data }]
+  const u16 = (v) => [v & 0xff, (v >> 8) & 0xff];
+  const parts = [[0x48, 0x42, 0x4b, 0x46], u16(1), u16(entries.length), new Uint8Array(8)];
+  for (const e of entries)
+    parts.push(name24(e.name), u16(e.idx), u16(0), u32(e.version || 0), u32(e.data.length), u32(crc32(e.data)), e.data);
+  return cat(...parts);
+}
+
+export function hbkUnpack(blob) {               // -> [{ name, idx, version, data }], or throws
+  if (blob.length < 16 || blob[0] !== 0x48 || blob[1] !== 0x42 || blob[2] !== 0x4b || blob[3] !== 0x46)
+    throw new Error("not a preset file of fm1-dock (.hbk)");
+  if ((blob[4] | blob[5] << 8) !== 1) throw new Error("a preset file of a newer format: update this page");
+  const out = [];
+  let at = 16;
+  for (let n = blob[6] | blob[7] << 8; n; n--) {
+    if (at + 40 > blob.length) throw new Error("the preset file is cut short");
+    const size = rd32(blob, at + 32), data = blob.subarray(at + 40, at + 40 + size);
+    if (!size || size > BANK_MAX || data.length !== size || crc32(data) !== rd32(blob, at + 36))
+      throw new Error("the preset file is damaged");
+    out.push({ name: cstr(blob, at, at + 24), idx: blob[at + 24] | blob[at + 25] << 8, version: rd32(blob, at + 28), data });
+    at += 40 + size;
+  }
+  return out;
 }
 
 // a probe's argument: "1,2,0x30" (32-bit words) or "hex:0a0b0c"
